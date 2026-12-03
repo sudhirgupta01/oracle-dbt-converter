@@ -1,0 +1,11 @@
+version: 2
+models:
+  - name: stg_departments
+    columns:
+      - name: department_id
+        tests:
+          - not_null
+          - unique
+      - name: department_name
+        tests:
+          - not_null
