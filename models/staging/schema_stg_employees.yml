@@ -1,0 +1,15 @@
+version: 2
+
+models:
+  - name: stg_employees
+    description: Staging view for raw employee records
+    columns:
+      - name: employee_id
+        tests:
+          - unique
+          - not_null
+      - name: active_flag
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['Y', 'N']
