@@ -1,0 +1,15 @@
+version: 2
+
+models:
+  - name: mart_employee_payroll_payout
+    description: Final calculation model for employee payroll payout matching Snowflake target semantics.
+    columns:
+      - name: employee_id
+        tests:
+          - unique
+          - not_null
+      - name: net_payout
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: "net_payout >= 0"
