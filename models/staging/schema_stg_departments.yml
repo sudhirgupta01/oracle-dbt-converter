@@ -1,0 +1,10 @@
+version: 2
+
+models:
+  - name: stg_departments
+    description: Staging view for department master data
+    columns:
+      - name: department_id
+        tests:
+          - unique
+          - not_null
