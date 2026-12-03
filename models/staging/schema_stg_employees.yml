@@ -1,0 +1,13 @@
+version: 2
+models:
+  - name: stg_employees
+    columns:
+      - name: employee_id
+        tests:
+          - not_null
+          - unique
+      - name: status
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['A', 'I', 'L', 'UNKNOWN']
