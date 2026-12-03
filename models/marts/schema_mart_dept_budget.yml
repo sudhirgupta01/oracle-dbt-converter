@@ -1,0 +1,21 @@
+version: 2
+
+models:
+  - name: mart_dept_budget
+    description: Mart containing aggregated department budget utilization based on employee allocations.
+    columns:
+      - name: dept_id
+        description: Primary key for departments.
+        tests:
+          - unique
+          - not_null
+      - name: dept_name
+        description: Name of the department.
+        tests:
+          - not_null
+      - name: total_used
+        description: Total allocated amount used by the department.
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: "total_used >= 0"
