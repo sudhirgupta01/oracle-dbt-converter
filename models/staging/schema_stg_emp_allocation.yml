@@ -1,0 +1,18 @@
+version: 2
+
+models:
+  - name: stg_emp_allocation
+    description: Staging view for employee allocations with projected salary adjustments.
+    columns:
+      - name: emp_id
+        description: Primary key for employees.
+        tests:
+          - not_null
+      - name: dept_id
+        description: Foreign key for department.
+        tests:
+          - not_null
+      - name: allocated_amt
+        description: Adjusted salary amount.
+        tests:
+          - not_null
