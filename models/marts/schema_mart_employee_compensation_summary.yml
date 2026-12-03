@@ -1,0 +1,14 @@
+version: 2
+models:
+  - name: mart_employee_compensation_summary
+    description: "Aggregated employee compensation summary with ANSI left joins and Snowflake incrementality"
+    columns:
+      - name: employee_id
+        tests:
+          - not_null
+          - unique
+      - name: total_comp
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
