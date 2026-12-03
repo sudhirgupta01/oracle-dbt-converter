@@ -1,0 +1,9 @@
+version: 2
+
+models:
+  - name: stg_payroll_adjustments
+    description: Staging view for payroll adjustments and bonuses
+    columns:
+      - name: employee_id
+        tests:
+          - not_null
