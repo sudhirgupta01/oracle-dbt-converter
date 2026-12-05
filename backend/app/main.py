@@ -1,9 +1,11 @@
+import io
 import json
 import os
 import re
 from pathlib import Path
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from google import genai
 from google.genai import types
@@ -13,8 +15,14 @@ from app.compiler_gate import (
     run_compiler_gate,
     sanitize_dbt_schema_yaml,
 )
+from app.sttm_parser import (
+    analyze_sttm_dag,
+    build_sample_sttm_xlsx,
+    is_sttm_input,
+    parse_sttm_bytes,
+)
 
-app = FastAPI(title="Oracle Modernisation Accelerator Orchestrator", version="3.1.0")
+app = FastAPI(title="Oracle Modernisation Accelerator Orchestrator", version="3.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -136,20 +144,41 @@ def health_check():
     prompts = [p.name for p in sorted(PROMPTS_DIR.glob("*.md"))] if PROMPTS_DIR.exists() else []
     return {
         "status": "Backend orchestrator running cleanly!",
-        "version": "3.1.1",
+        "version": "3.2.0",
         "serverKeyConfigured": bool(os.environ.get("GEMINI_API_KEY")),
+        "sttmIngestionEnabled": True,
         "promptRegistry": prompts,
     }
 
 
+@app.post("/api/v1/parse-sttm")
+async def upload_sttm(file: UploadFile = File(...)):
+    raw_bytes = await file.read()
+    return parse_sttm_bytes(file.filename or "sttm.csv", raw_bytes)
+
+
+@app.get("/api/v1/sample-sttm.xlsx")
+def download_sample_sttm():
+    xlsx_bytes = build_sample_sttm_xlsx()
+    return StreamingResponse(
+        io.BytesIO(xlsx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="bfsi_card_settlement_sttm.xlsx"'},
+    )
+
+
 @app.post("/api/v1/analyze-dag")
 async def analyze_dag(req: DagRequest):
-    result = detect_ast_cycles(req.oracle_sql)
+    result = (
+        analyze_sttm_dag(req.oracle_sql)
+        if is_sttm_input(req.oracle_sql)
+        else detect_ast_cycles(req.oracle_sql)
+    )
 
     suggested_fix = None
     if result["hasLoop"]:
         template = load_prompt("01_dag_architect.md")
-        prompt = f"{template}\n\nDetected cycles: {result['cycles']}\n\nOracle Source:\n{req.oracle_sql}"
+        prompt = f"{template}\n\nDetected cycles: {result['cycles']}\n\nSource Input:\n{req.oracle_sql}"
         parsed = call_gemini_json(prompt, temperature=0.0)
         suggested_fix = parsed.get("suggestedCodeFix")
 
@@ -162,30 +191,31 @@ async def analyze_dag(req: DagRequest):
 
 @app.post("/api/v1/transpile")
 async def transpile_sql(req: TranspileRequest):
-    template = load_prompt("02_dbt_transpiler.md")
+    prompt_file = "05_sttm_transpiler.md" if is_sttm_input(req.oracle_sql) else "02_dbt_transpiler.md"
+    template = load_prompt(prompt_file)
 
     oracle_override = ""
     if req.target_id == "oracle":
         oracle_override = (
             "\nSPECIAL TARGET OVERRIDE FOR ORACLE (dbt-oracle):\n"
-            "- Refactor legacy Oracle PL/SQL into modular dbt-oracle models staying on Oracle Database.\n"
+            "- Target is Oracle Database using dbt-oracle.\n"
             "- PRESERVE native Oracle SQL functions (NVL, DECODE, SYSDATE, TRUNC, CONNECT BY PRIOR, .NEXTVAL).\n"
-            "- Focus on decomposing packages, cursors, and temp tables into staging -> intermediate -> marts.\n"
         )
 
     demo_drift_instruction = ""
     if req.simulate_drift:
         demo_drift_instruction = (
             "\nDEMO DRIFT SIMULATION ACTIVE:\n"
-            "- Intentionally leave ONE nullable numeric addition or division unguarded in the final mart model "
+            "- Intentionally leave ONE nullable numeric addition or multiplication unguarded in the final mart model "
             "so Dual Run Validation catches a realistic NULL_SEMANTIC_DRIFT for live remediation demo.\n"
         )
 
+    source_heading = "STTM Specification" if is_sttm_input(req.oracle_sql) else "Oracle Source"
     prompt = (
         template.replace("{{TARGET_LABEL}}", req.target_label)
         .replace("{{ORACLE_OVERRIDE}}", oracle_override)
         .replace("{{DEMO_DRIFT_INSTRUCTION}}", demo_drift_instruction)
-        + f"\n\nOracle Source:\n{req.oracle_sql}"
+        + f"\n\n{source_heading}:\n{req.oracle_sql}"
     )
 
     parsed = call_gemini_json(prompt, temperature=0.1)
@@ -241,7 +271,7 @@ async def self_heal_bundle(req: SelfHealRequest):
         .replace("{{DRIFT_TYPE}}", req.drift_type)
         .replace("{{HEAL_ACTION}}", req.heal_action)
         .replace("{{TERMINAL_DRIFT_LOG}}", req.terminal_drift_log)
-        + f"\n\nOriginal Oracle Source:\n{req.oracle_sql}\n\nCurrent Models:\n{serialized_models}"
+        + f"\n\nOriginal Source:\n{req.oracle_sql}\n\nCurrent Models:\n{serialized_models}"
         + f"\n\nCurrent Parity Test SQL:\n{req.parity_test_sql}"
     )
 

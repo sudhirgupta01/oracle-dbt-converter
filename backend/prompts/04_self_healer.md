@@ -6,7 +6,7 @@ Ensure every patched model satisfies all enterprise & target-dialect rules for {
 - Uses ROW_NUMBER() OVER (...) CTE if Oracle projected a ROWNUM alias in outer SELECT *.
 - Preserves native sequences for {{TARGET_LABEL}} instead of MD5 surrogate keys.
 - Guards '' vs NULL concatenations, nullable arithmetic (COALESCE), division-by-zero (SAFE_DIVIDE / NULLIF), and target-specific rules.
-- Encodes Oracle RAISE_APPLICATION_ERROR checks as dbt tests in schema.yml.
+- STRICT YAML INDENTATION & SYNTAX (dbt 1.12+): Always use 2-space nested YAML indentation (`  - name:`, `    columns:`, `      - name:`, `        tests:`, `          - unique`, `          - not_null`) and NEVER put a trailing colon after simple tests.
 - Updates "parityTestSql" so column names match the patched models.
 
 Return ONLY a JSON object with this exact schema:
@@ -16,7 +16,7 @@ Return ONLY a JSON object with this exact schema:
       "name": "string",
       "layer": "staging | intermediate | marts",
       "sql": "string (complete patched SQL)",
-      "yaml": "string (complete patched YAML)"
+      "yaml": "string (complete properly indented 2-space patched YAML)"
     }
   ],
   "parityTestSql": "string (updated dbt singular parity test SQL matching patched columns)"

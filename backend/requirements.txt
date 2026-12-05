@@ -5,3 +5,6 @@ dbt-core
 dbt-postgres
 google-genai
 pydantic
+pyyaml
+python-multipart
+openpyxl

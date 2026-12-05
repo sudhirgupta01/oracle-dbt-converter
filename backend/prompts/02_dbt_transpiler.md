@@ -38,7 +38,18 @@ Strictly obey ALL 10 architectural & semantic rules:
 
 8. PROCEDURAL VALIDATIONS TO SCHEMA.YML ASSERTIONS:
 - Encode PL/SQL validation checks (RAISE_APPLICATION_ERROR, negative value checks) as dbt tests in schema.yml (e.g., dbt_utils.expression_is_true, accepted_values, not_null).
-- YAML SYNTAX RULE (dbt 1.12+): Never place a trailing colon after simple tests (write `- unique` and `- not_null`, NEVER `- unique:` or `- not_null:`). Only use a colon when passing a non-empty dictionary of arguments (e.g., `- accepted_values: { values: ['E1', 'M1'] }`).
+- STRICT YAML INDENTATION & SYNTAX (dbt 1.12+): Always use strict 2-space nested YAML indentation and NEVER place a trailing colon after simple tests (`- unique` and `- not_null`, NEVER `- unique:` or `- not_null:`). Format every `yaml` field using this exact indentation structure:
+version: 2
+
+models:
+  - name: stg_example
+    description: "Model description"
+    columns:
+      - name: id_column
+        description: "Primary key"
+        tests:
+          - unique
+          - not_null
 
 9. AUTOMATED PARITY TEST SQL:
 - Generate a standalone dbt singular test query in "parityTestSql" that returns failing rows if row counts or key numeric totals diverge from expected source invariants.
@@ -53,7 +64,7 @@ Return ONLY a JSON object with this exact schema:
       "name": "string (snake_case model name)",
       "layer": "staging | intermediate | marts",
       "sql": "string (complete dbt SQL starting with {{ config(...) }})",
-      "yaml": "string (complete dbt schema.yml for this model)"
+      "yaml": "string (complete properly indented 2-space dbt schema.yml)"
     }
   ],
   "parityTestSql": "string (dbt singular test SQL returning rows on data parity mismatch)",
