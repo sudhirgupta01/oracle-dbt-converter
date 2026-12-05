@@ -1,60 +1,75 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useMemo } from 'react';
 
-const DEFAULT_BACKEND_URL = 'https://symmetrical-zebra-qpp7wwg74439x5p-8000.app.github.dev';
+const DEFAULT_BACKEND_URL = 'http://localhost:8000';
 
-const DB_TARGETS = [
-  { id: 'snowflake', label: 'Snowflake', profile: 'oracle_snowflake_wh' },
-  { id: 'bigquery', label: 'Google BigQuery', profile: 'oracle_bigquery_wh' },
-  { id: 'alloydb', label: 'Google AlloyDB (PostgreSQL)', profile: 'oracle_alloydb_pg' },
-  { id: 'spanner', label: 'Google Cloud Spanner', profile: 'oracle_cloud_spanner' },
-  { id: 'cloudsql_pg', label: 'Google Cloud SQL (PostgreSQL)', profile: 'oracle_cloudsql_pg' },
-  { id: 'databricks', label: 'Databricks SQL', profile: 'oracle_databricks_lakehouse' },
-  { id: 'fabric', label: 'Microsoft Fabric Warehouse', profile: 'oracle_ms_fabric' },
-  { id: 'redshift', label: 'Amazon Redshift', profile: 'oracle_aws_redshift' },
-  { id: 'synapse', label: 'Azure Synapse Analytics', profile: 'oracle_azure_synapse' },
-  { id: 'sqlserver', label: 'SQL Server / Azure SQL', profile: 'oracle_sqlserver' },
-  { id: 'postgres', label: 'PostgreSQL (Self-Managed)', profile: 'oracle_postgres' },
-  { id: 'athena', label: 'Amazon Athena (Trino)', profile: 'oracle_aws_athena' },
-  { id: 'spark', label: 'Apache Spark SQL', profile: 'oracle_apache_spark' },
-  { id: 'duckdb', label: 'DuckDB (Local / CI)', profile: 'oracle_duckdb_ci' },
-  { id: 'oracle', label: 'Oracle (dbt-oracle)', profile: 'oracle_dbt_native' }
+const TARGET_PLATFORMS = [
+  { id: 'snowflake', label: 'Snowflake' },
+  { id: 'bigquery', label: 'Google BigQuery' },
+  { id: 'databricks', label: 'Databricks SQL' },
+  { id: 'oracle', label: 'Oracle (dbt-oracle)' },
+  { id: 'postgres', label: 'PostgreSQL (Self-Managed)' },
+  { id: 'cloudsql_pg', label: 'Google Cloud SQL (PostgreSQL)' },
+  { id: 'alloydb', label: 'Google AlloyDB (PostgreSQL)' },
+  { id: 'spanner', label: 'Google Cloud Spanner' },
+  { id: 'redshift', label: 'Amazon Redshift' },
+  { id: 'fabric', label: 'Microsoft Fabric Warehouse' },
+  { id: 'synapse', label: 'Azure Synapse Analytics' },
+  { id: 'tsql', label: 'SQL Server / Azure SQL' },
+  { id: 'athena', label: 'Amazon Athena (Trino)' },
+  { id: 'spark', label: 'Apache Spark SQL' },
+  { id: 'duckdb', label: 'DuckDB (Local / CI)' },
 ];
 
-// Zero-dependency pure-JS ZIP file generator (Store method, UTF-8 safe)
-function buildZipBlob(filesMap) {
-  const encoder = new TextEncoder();
-  const crcTable = new Uint32Array(256);
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
     let c = i;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    crcTable[i] = c;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
   }
-  const crc32 = (buf) => {
-    let crc = 0xffffffff;
-    for (let i = 0; i < buf.length; i++) crc = crcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
-    return (crc ^ 0xffffffff) >>> 0;
-  };
+  return table;
+})();
 
-  const localChunks = [];
-  const centralChunks = [];
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildZipBlob(filesMap) {
+  const encoder = new TextEncoder();
+  const entries = Object.entries(filesMap).map(([name, content]) => {
+    const nameBytes = encoder.encode(name.replace(/^\/+/, ''));
+    const dataBytes = encoder.encode(content ?? '');
+    return { nameBytes, dataBytes, crc: crc32(dataBytes) };
+  });
+
+  const localParts = [];
+  const centralParts = [];
   let offset = 0;
 
-  Object.entries(filesMap).forEach(([filePath, content]) => {
-    const nameBytes = encoder.encode(filePath);
-    const dataBytes = encoder.encode(content);
-    const crc = crc32(dataBytes);
-
+  for (const entry of entries) {
+    const { nameBytes, dataBytes, crc } = entry;
     const localHeader = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(localHeader.buffer);
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0x0800, true);
     lv.setUint16(8, 0, true);
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0x5821, true);
     lv.setUint32(14, crc, true);
     lv.setUint32(18, dataBytes.length, true);
     lv.setUint32(22, dataBytes.length, true);
     lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
     localHeader.set(nameBytes, 30);
+
+    localParts.push(localHeader, dataBytes);
 
     const centralHeader = new Uint8Array(46 + nameBytes.length);
     const cv = new DataView(centralHeader.buffer);
@@ -62,791 +77,719 @@ function buildZipBlob(filesMap) {
     cv.setUint16(4, 20, true);
     cv.setUint16(6, 20, true);
     cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0x5821, true);
     cv.setUint32(16, crc, true);
     cv.setUint32(20, dataBytes.length, true);
     cv.setUint32(24, dataBytes.length, true);
     cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
     cv.setUint32(42, offset, true);
     centralHeader.set(nameBytes, 46);
 
-    localChunks.push(localHeader, dataBytes);
-    centralChunks.push(centralHeader);
+    centralParts.push(centralHeader);
     offset += localHeader.length + dataBytes.length;
-  });
+  }
 
-  const centralSize = centralChunks.reduce((acc, c) => acc + c.length, 0);
+  const centralSize = centralParts.reduce((acc, arr) => acc + arr.length, 0);
   const eocd = new Uint8Array(22);
   const ev = new DataView(eocd.buffer);
   ev.setUint32(0, 0x06054b50, true);
-  ev.setUint16(8, centralChunks.length, true);
-  ev.setUint16(10, centralChunks.length, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
   ev.setUint32(12, centralSize, true);
   ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
 
-  return new Blob([...localChunks, ...centralChunks, eocd], { type: 'application/zip' });
+  return new Blob([...localParts, ...centralParts, eocd], { type: 'application/zip' });
+}
+
+function buildAsciiTree(filePaths) {
+  const root = {};
+  const comments = {
+    'dbt_project.yml': '  # Configured for target profile',
+    'packages.yml': '  # Auto-included for dbt_utils macro dependencies',
+  };
+
+  Object.keys(filePaths)
+    .sort()
+    .forEach((path) => {
+      const parts = path.split('/');
+      let node = root;
+      parts.forEach((part, idx) => {
+        if (!node[part]) {
+          node[part] = idx === parts.length - 1 ? null : {};
+        }
+        if (node[part] !== null) {
+          node = node[part];
+        }
+      });
+      if (path.startsWith('tests/assert_parity_')) {
+        comments[parts[parts.length - 1]] = '  # Automated row-count & aggregate parity test';
+      }
+    });
+
+  const renderNode = (obj, prefix = '') => {
+    const keys = Object.keys(obj).sort((a, b) => {
+      const aDir = obj[a] !== null;
+      const bDir = obj[b] !== null;
+      if (a === 'dbt_project.yml') return -1;
+      if (b === 'dbt_project.yml') return 1;
+      if (aDir !== bDir) return aDir ? -1 : 1;
+      return a.localeCompare(b);
+    });
+
+    let lines = [];
+    keys.forEach((key, index) => {
+      const isLast = index === keys.length - 1;
+      const connector = isLast ? '└── ' : '├── ';
+      const isDir = obj[key] !== null;
+      const note = !isDir && comments[key] ? comments[key] : '';
+      lines.push(`${prefix}${connector}${key}${isDir ? '/' : ''}${note}`);
+      if (isDir) {
+        const childPrefix = prefix + (isLast ? '    ' : '│   ');
+        lines = lines.concat(renderNode(obj[key], childPrefix));
+      }
+    });
+    return lines;
+  };
+
+  return ['oracle_modernised_warehouse/', ...renderNode(root)].join('\n');
 }
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('transpiler');
+  const [sourceCode, setSourceCode] = useState('');
+  const [targetId, setTargetId] = useState('snowflake');
+  const [folderPrefix, setFolderPrefix] = useState('models');
+
+  const [backendUrl, setBackendUrl] = useState(() => {
+    if (typeof window === 'undefined') return DEFAULT_BACKEND_URL;
+    return (
+      localStorage.getItem('oma_backend_url') ||
+      localStorage.getItem('backendUrl') ||
+      localStorage.getItem('orchestratorUrl') ||
+      DEFAULT_BACKEND_URL
+    );
+  });
+  const [simulateDrift, setSimulateDrift] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return localStorage.getItem('oma_simulate_drift') === 'true';
+  });
+
+  const [dagResult, setDagResult] = useState(null);
+  const [dagApproved, setDagApproved] = useState(false);
+  const [isDagLoading, setIsDagLoading] = useState(false);
+
+  const [models, setModels] = useState([]);
+  const [activeModelIdx, setActiveModelIdx] = useState(0);
+  const [parityTestSql, setParityTestSql] = useState('');
+  const [advisory, setAdvisory] = useState('');
+  const [isTranspiling, setIsTranspiling] = useState(false);
+
+  const [validationResult, setValidationResult] = useState(null);
+  const [isValidating, setIsValidating] = useState(false);
+  const [isHealing, setIsHealing] = useState(false);
+  const [autoHealEnabled, setAutoHealEnabled] = useState(false);
+  const [isSelfHealed, setIsSelfHealed] = useState(false);
+  const [terminalLogs, setTerminalLogs] = useState([]);
+
+  const [selectedBundleFile, setSelectedBundleFile] = useState('dbt_project.yml');
+
+  const [statusMessage, setStatusMessage] = useState('');
+  const [lastPrUrl, setLastPrUrl] = useState('');
+  const [showOrchestratorModal, setShowOrchestratorModal] = useState(false);
+  const [tempBackendUrl, setTempBackendUrl] = useState(backendUrl);
+  const [tempSimulateDrift, setTempSimulateDrift] = useState(simulateDrift);
+  const [healthStatus, setHealthStatus] = useState(null);
+
+  const [showGithubModal, setShowGithubModal] = useState(false);
+  const [ghToken, setGhToken] = useState('');
+  const [ghRepo, setGhRepo] = useState('');
+  const [ghBaseBranch, setGhBaseBranch] = useState('main');
+  const [ghBranchName, setGhBranchName] = useState('feat/dbt-oracle-modernisation');
+  const [ghPrTitle, setGhPrTitle] = useState('feat(dbt): modernise Oracle pipeline with compiler-verified models');
+  const [isCreatingPr, setIsCreatingPr] = useState(false);
+
   const fileInputRef = useRef(null);
 
-  // Core Code & Package Decomposition States
-  const [sourceCode, setSourceCode] = useState('');
-  const [uploadedFileName, setUploadedFileName] = useState('');
-  const [targetDb, setTargetDb] = useState('snowflake');
-  const [generatedModels, setGeneratedModels] = useState([]);
-  const [selectedModelIdx, setSelectedModelIdx] = useState(0);
-  const [parityTestSql, setParityTestSql] = useState('');
-  const [architecturalAdvisory, setArchitecturalAdvisory] = useState(null);
-
-  // UI & Loading States
-  const [isLoading, setIsLoading] = useState(false);
-  const [statusMessage, setStatusMessage] = useState('');
-  const [isError, setIsError] = useState(false);
-
-  // DAG Analysis & Human-in-the-Loop States
-  const [isDagLoading, setIsDagLoading] = useState(false);
-  const [showDagModal, setShowDagModal] = useState(false);
-  const [dagStatus, setDagStatus] = useState('pending');
-  const [dagData, setDagData] = useState(null);
-
-  // Server-Side Orchestrator & Demo Controls (Zero LLM API Keys in Browser)
-  const [backendUrl, setBackendUrl] = useState(
-    () => localStorage.getItem('oracle_backend_url') || DEFAULT_BACKEND_URL
+  const currentTarget = useMemo(
+    () => TARGET_PLATFORMS.find((t) => t.id === targetId) || TARGET_PLATFORMS[0],
+    [targetId]
   );
-  const [simulateDrift, setSimulateDrift] = useState(
-    () => localStorage.getItem('oracle_simulate_drift') === 'true'
-  );
-  const [modelFolderPrefix, setModelFolderPrefix] = useState('models');
 
-  // Modals & Git Credentials
-  const [showConfigModal, setShowConfigModal] = useState(false);
-  const [showGitModal, setShowGitModal] = useState(false);
-  const [rememberSecrets, setRememberSecrets] = useState(
-    () => localStorage.getItem('oracle_remember_secrets') !== 'false'
-  );
-  const [gitToken, setGitToken] = useState(
-    () => localStorage.getItem('github_pat') || sessionStorage.getItem('github_pat') || ''
-  );
-  const [gitOwner, setGitOwner] = useState(
-    () => localStorage.getItem('github_owner') || sessionStorage.getItem('github_owner') || ''
-  );
-  const [gitRepo, setGitRepo] = useState(
-    () => localStorage.getItem('github_repo') || sessionStorage.getItem('github_repo') || ''
-  );
-  const [gitUsePr, setGitUsePr] = useState(true);
-  const [isDeploying, setIsDeploying] = useState(false);
-  const [lastPrUrl, setLastPrUrl] = useState('');
-
-  // Dynamic Scaffolder State
-  const [scaffoldTree, setScaffoldTree] = useState(null);
-
-  // Deterministic Compiler + Dual-Run Validation & Healing State
-  const [validationRun, setValidationRun] = useState(false);
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [analysisResult, setAnalysisResult] = useState(null);
-  const [aiSelfHealing, setAiSelfHealing] = useState(false);
-  const [isRemediating, setIsRemediating] = useState(false);
-  const [isSelfHealedCode, setIsSelfHealedCode] = useState(false);
-
-  const getCleanBackendUrl = () => backendUrl.trim().replace(/\/+$/, '');
-
-  const persistSecret = (key, value, persistLocal) => {
-    sessionStorage.setItem(key, value);
-    if (persistLocal) {
-      localStorage.setItem(key, value);
-    } else {
-      localStorage.removeItem(key);
-    }
-  };
-
-  const saveConfig = () => {
-    const cleanUrl = getCleanBackendUrl() || DEFAULT_BACKEND_URL;
-    setBackendUrl(cleanUrl);
-    localStorage.setItem('oracle_backend_url', cleanUrl);
-    localStorage.setItem('oracle_simulate_drift', String(simulateDrift));
-    localStorage.setItem('oracle_remember_secrets', String(rememberSecrets));
-    setShowConfigModal(false);
-    showStatus(
-      `Server Orchestrator configured (${cleanUrl}${simulateDrift ? ' | Demo Drift Simulation ON' : ''}).`
-    );
-  };
-
-  const saveGitConfig = () => {
-    persistSecret('github_pat', gitToken.trim(), rememberSecrets);
-    persistSecret('github_owner', gitOwner.trim(), rememberSecrets);
-    persistSecret('github_repo', gitRepo.trim(), rememberSecrets);
-    setShowGitModal(false);
-    showStatus(`GitHub configuration saved (${gitUsePr ? 'Pull Request mode' : 'Direct commit mode'}).`);
-  };
-
-  const purgeAllSecrets = () => {
-    ['oracle_engine_key', 'github_pat', 'github_owner', 'github_repo'].forEach((k) => {
-      sessionStorage.removeItem(k);
-      localStorage.removeItem(k);
-    });
-    localStorage.setItem('oracle_remember_secrets', 'false');
-    setGitToken('');
-    setGitOwner('');
-    setGitRepo('');
-    setRememberSecrets(false);
-    showStatus('All stored credentials purged from browser memory.');
-  };
-
-  const showStatus = (msg, error = false) => {
-    setStatusMessage(msg);
-    setIsError(error);
-  };
-
-  const resetGeneratedStates = () => {
-    setScaffoldTree(null);
-    setValidationRun(false);
-    setAnalysisResult(null);
-    setAiSelfHealing(false);
-    setIsSelfHealedCode(false);
-    setArchitecturalAdvisory(null);
-    setParityTestSql('');
-    setLastPrUrl('');
-  };
-
-  const handleResetWorkspace = () => {
-    setSourceCode('');
-    setUploadedFileName('');
-    setGeneratedModels([]);
-    setSelectedModelIdx(0);
-    setDagStatus('pending');
-    setDagData(null);
-    setShowDagModal(false);
-    resetGeneratedStates();
-    showStatus('Workspace reset. Ready for new Oracle PL/SQL or Package input.');
-  };
-
-  const handleSourceChange = (e) => {
-    setSourceCode(e.target.value);
-    setDagStatus('pending');
-    setDagData(null);
-    setGeneratedModels([]);
-    setSelectedModelIdx(0);
-    resetGeneratedStates();
-  };
-
-  const handleFileUpload = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const content = String(ev.target?.result || '');
-      setSourceCode(content);
-      setUploadedFileName(file.name);
-      setDagStatus('pending');
-      setDagData(null);
-      setGeneratedModels([]);
-      setSelectedModelIdx(0);
-      resetGeneratedStates();
-      showStatus(`Loaded ${file.name} (${content.split('\n').length} lines). Click "Analyze DAG" next.`);
-    };
-    reader.readAsText(file);
-    e.target.value = '';
-  };
-
-  const formatMultiline = (val) =>
-    typeof val === 'string' ? val.replace(/\|\|\|/g, '\n').replace(/\\n/g, '\n') : val;
-
-  const stripCodeFences = (str) =>
-    typeof str === 'string'
-      ? str.replace(/^```[a-zA-Z]*\s*\n?/gm, '').replace(/```\s*$/gm, '').trim()
-      : str;
-
-  const detectImperativeConstructs = (sqlText) => {
-    const matches = [];
-    if (/\bCURSOR\b|\bFETCH\b|\bLOOP\b|\bBULK\s+COLLECT\b|\bFORALL\b/i.test(sqlText))
-      matches.push('Cursor / BULK COLLECT / Row-by-Row Loop');
-    if (/\bUPDATE\b|\bDELETE\b|\bINSERT\b|\bMERGE\b/i.test(sqlText)) matches.push('Imperative DML Mutation');
-    if (/\bCOMMIT\b|\bROLLBACK\b|\bAUTONOMOUS_TRANSACTION\b/i.test(sqlText))
-      matches.push('Explicit / Autonomous Transaction Control');
-    if (/\bRAISE_APPLICATION_ERROR\b|\bEXCEPTION\b|\bDBMS_OUTPUT\b/i.test(sqlText))
-      matches.push('Procedural Exception / Application Error Handling');
-    if (/\bCONNECT\s+BY\b/i.test(sqlText)) matches.push('Hierarchical CONNECT BY Recursion');
-    if (/\bEXECUTE\s+IMMEDIATE\b/i.test(sqlText)) matches.push('Dynamic SQL (EXECUTE IMMEDIATE)');
-    return matches;
-  };
-
-  const getNormalizedPrefix = (prefixOverride = modelFolderPrefix) => {
-    const cleaned = (prefixOverride || 'models').trim().replace(/^\/+|\/+$/g, '');
+  const cleanFolderPrefix = useMemo(() => {
+    const cleaned = folderPrefix.trim().replace(/^\/+|\/+$/g, '');
     return cleaned || 'models';
-  };
+  }, [folderPrefix]);
 
-  // Unified Project Bundle Builder (Synchronized across Scaffolder, ZIP Export, and GitHub Push)
-  const buildDbtProjectBundle = (
-    modelsList,
-    paritySql,
-    activeTargetId = targetDb,
-    prefixOverride = modelFolderPrefix
-  ) => {
-    const files = {};
-    const prefix = getNormalizedPrefix(prefixOverride);
-    const rootModelPath = prefix.split('/')[0] || 'models';
-    const allContent = modelsList.map((m) => `${m.sql}\n${m.yaml}`).join('\n') + `\n${paritySql || ''}`;
-    const usesDbtUtils = /\bdbt_utils\./i.test(allContent);
-    const targetObj = DB_TARGETS.find((t) => t.id === activeTargetId) || DB_TARGETS[0];
+  const projectFiles = useMemo(() => {
+    const profileName = `oracle_${targetId}_wh`;
+    const files = {
+      'dbt_project.yml': [
+        "name: 'oracle_modernised_warehouse'",
+        "version: '1.0.0'",
+        'config-version: 2',
+        `profile: '${profileName}'`,
+        `model-paths: ["${cleanFolderPrefix}"]`,
+        'test-paths: ["tests"]',
+        '',
+      ].join('\n'),
+      'packages.yml': [
+        'packages:',
+        '  - package: dbt-labs/dbt_utils',
+        "    version: ['>=1.1.1', '<2.0.0']",
+        '',
+      ].join('\n'),
+    };
 
-    files['dbt_project.yml'] = `name: 'oracle_modernised_warehouse'
-version: '1.0.0'
-config-version: 2
-
-profile: '${targetObj.profile}'
-
-model-paths: ["${rootModelPath}"]
-test-paths: ["tests"]
-macro-paths: ["macros"]
-
-models:
-  oracle_modernised_warehouse:
-    staging:
-      +materialized: view
-    intermediate:
-      +materialized: ephemeral
-    marts:
-      +materialized: table
-`;
-
-    if (usesDbtUtils) {
-      files['packages.yml'] = `packages:
-  - package: dbt-labs/dbt_utils
-    version: [">=1.1.1", "<2.0.0"]
-`;
-    }
-
-    modelsList.forEach((m) => {
-      const safeName = (m.name || 'stg_oracle_model').replace(/[^a-z0-9_]/gi, '').toLowerCase();
-      const layer = ['staging', 'intermediate', 'marts'].includes(m.layer)
-        ? m.layer
-        : safeName.startsWith('stg_')
-        ? 'staging'
-        : safeName.startsWith('int_')
-        ? 'intermediate'
-        : 'marts';
-
-      files[`${prefix}/${layer}/${safeName}.sql`] = m.sql;
-      if (m.yaml?.trim()) {
-        files[`${prefix}/${layer}/schema_${safeName}.yml`] = m.yaml;
+    models.forEach((m) => {
+      const layer = m.layer || 'marts';
+      const name = m.name || 'stg_oracle_model';
+      files[`${cleanFolderPrefix}/${layer}/${name}.sql`] = m.sql || '';
+      if (m.yaml) {
+        files[`${cleanFolderPrefix}/${layer}/schema_${name}.yml`] = m.yaml;
       }
     });
 
-    if (paritySql?.trim()) {
-      const primaryName = (modelsList[0]?.name || 'oracle_model').replace(/[^a-z0-9_]/gi, '').toLowerCase();
-      files[`tests/assert_parity_${primaryName}.sql`] = paritySql;
+    if (parityTestSql && models.length > 0) {
+      const primaryName = models[0]?.name || 'model';
+      files[`tests/assert_parity_${primaryName}.sql`] = parityTestSql;
     }
 
     return files;
+  }, [models, parityTestSql, cleanFolderPrefix, targetId]);
+
+  const asciiTree = useMemo(() => buildAsciiTree(projectFiles), [projectFiles]);
+
+  const parityFileName = useMemo(() => {
+    const primaryName = models[0]?.name || 'model';
+    return `tests/assert_parity_${primaryName}.sql`;
+  }, [models]);
+
+  const handleReset = () => {
+    setSourceCode('');
+    setDagResult(null);
+    setDagApproved(false);
+    setModels([]);
+    setParityTestSql('');
+    setAdvisory('');
+    setValidationResult(null);
+    setIsSelfHealed(false);
+    setLastPrUrl('');
+    setActiveTab('transpiler');
+    setStatusMessage('Workspace cleared.');
   };
 
-  const renderAsciiTreeFromBundle = (filesMap) => {
-    const paths = Object.keys(filesMap).sort();
-    const root = {};
-    paths.forEach((p) => {
-      const parts = p.split('/');
-      let curr = root;
-      parts.forEach((part, idx) => {
-        if (!curr[part]) curr[part] = idx === parts.length - 1 ? null : {};
-        curr = curr[part];
-      });
-    });
+  const handleFileUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const lowerName = file.name.toLowerCase();
 
-    const lines = ['oracle_modernised_warehouse/'];
-    const walk = (node, prefix) => {
-      const entries = Object.entries(node);
-      entries.forEach(([key, val], i) => {
-        const isLast = i === entries.length - 1;
-        const branch = isLast ? '└── ' : '├── ';
-        let note = '';
-        if (key === 'dbt_project.yml') note = `  # Configured for target profile`;
-        if (key === 'packages.yml') note = '  # Auto-included for dbt_utils macro dependencies';
-        if (key.startsWith('assert_parity_')) note = '  # Automated row-count & aggregate parity test';
-        lines.push(`${prefix}${branch}${key}${val === null ? note : '/'}`);
-        if (val !== null) walk(val, prefix + (isLast ? '    ' : '│   '));
-      });
-    };
-    walk(root, '');
-    return lines.join('\n');
-  };
-
-  const handleFolderPrefixChange = (newPrefix) => {
-    setModelFolderPrefix(newPrefix);
-    if (generatedModels.length > 0) {
-      const bundle = buildDbtProjectBundle(generatedModels, parityTestSql, targetDb, newPrefix);
-      setScaffoldTree(renderAsciiTreeFromBundle(bundle));
-    }
-  };
-
-  const handleDownloadZip = () => {
-    if (generatedModels.length === 0) return showStatus('Generate dbt models first before exporting ZIP.', true);
-    const bundle = buildDbtProjectBundle(generatedModels, parityTestSql, targetDb, modelFolderPrefix);
-    const blob = buildZipBlob(bundle);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dbt_${(generatedModels[0]?.name || 'oracle_migration').toLowerCase()}.zip`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showStatus(`📦 Exported runnable dbt project ZIP (${Object.keys(bundle).length} files).`);
-  };
-
-  const buildAsciiFromEdges = (edges = {}, cycles = [], antiPatterns = []) => {
-    const lines = ['[DETERMINISTIC SQLGLOT AST LINEAGE GRAPH]', ''];
-    const entries = Object.entries(edges);
-    if (entries.length === 0) {
-      lines.push('  (No CREATE VIEW / TABLE statements detected — procedural script ready)');
-    } else {
-      entries.forEach(([target, deps]) => {
-        if (deps.length === 0) {
-          lines.push(`  [${target}] (Base Source)`);
-        } else {
-          deps.forEach((d, idx) => {
-            const connector = idx === deps.length - 1 ? '└──▶' : '├──▶';
-            lines.push(`  [${d}] ${connector} [${target}]`);
-          });
+    if (lowerName.endsWith('.csv') || lowerName.endsWith('.xlsx')) {
+      try {
+        setStatusMessage(`Parsing STTM spreadsheet (${file.name})...`);
+        const formData = new FormData();
+        formData.append('file', file);
+        const baseUrl = backendUrl.replace(/\/+$/, '');
+        const res = await fetch(`${baseUrl}/api/v1/parse-sttm`, {
+          method: 'POST',
+          body: formData,
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || `HTTP ${res.status}`);
         }
-      });
+        setSourceCode(data.sttmSpec);
+        setDagResult(null);
+        setDagApproved(false);
+        setModels([]);
+        setValidationResult(null);
+        setIsSelfHealed(false);
+        setStatusMessage(
+          `Loaded STTM "${data.filename}": ${data.rowCount} mapping rows → [${data.targetModels.join(', ')}].`
+        );
+      } catch (err) {
+        setStatusMessage(`STTM Upload Error: ${err.message}`);
+      } finally {
+        e.target.value = '';
+      }
+      return;
     }
-    if (cycles.length > 0) {
-      lines.push('', `  ⚠️ CIRCULAR LOOP DETECTED: ${cycles.join(', ')}`);
-    }
-    if (antiPatterns.length > 0) {
-      lines.push('', `  ℹ️ AST FLAGS: ${antiPatterns.join(', ')}`);
-    }
-    return lines.join('\n');
+
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      const content = evt.target?.result;
+      if (typeof content === 'string') {
+        setSourceCode(content);
+        setDagResult(null);
+        setDagApproved(false);
+        setModels([]);
+        setValidationResult(null);
+        setIsSelfHealed(false);
+        setStatusMessage(`Loaded Oracle script: ${file.name}`);
+      }
+      e.target.value = '';
+    };
+    reader.readAsText(file);
   };
 
-  // 1. Deterministic DAG Analyzer via FastAPI + sqlglot AST
   const handleAnalyzeDAG = async () => {
-    if (!sourceCode.trim()) return showStatus('Please paste or upload Oracle code first to analyze lineage.', true);
-
+    if (!sourceCode.trim()) return;
     setIsDagLoading(true);
-    setShowDagModal(true);
-    setDagData(null);
-
+    setLastPrUrl('');
+    setStatusMessage('Running deterministic AST / STTM lineage analysis on server...');
     try {
-      const response = await fetch(`${getCleanBackendUrl()}/api/v1/analyze-dag`, {
+      const baseUrl = backendUrl.replace(/\/+$/, '');
+      const res = await fetch(`${baseUrl}/api/v1/analyze-dag`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ oracle_sql: sourceCode })
+        body: JSON.stringify({ oracle_sql: sourceCode }),
       });
-
-      if (!response.ok) {
-        const errBody = await response.json().catch(() => ({}));
-        throw new Error(errBody.detail || `Backend returned HTTP ${response.status}`);
-      }
-
-      const data = await response.json();
-      const asciiDag = buildAsciiFromEdges(data.edges, data.cycles, data.antiPatterns);
-      const formattedData = {
-        hasLoop: Boolean(data.hasLoop),
-        asciiDag,
-        errorMessage: data.hasLoop
-          ? `Circular dependency detected by deterministic AST parser: ${(data.cycles || []).join(', ')}`
-          : null,
-        suggestedCodeFix: data.suggestedCodeFix ? stripCodeFences(formatMultiline(data.suggestedCodeFix)) : null
-      };
-
-      setDagData(formattedData);
-      setDagStatus(formattedData.hasLoop ? 'error' : 'clean');
-      if (!formattedData.hasLoop) {
-        showStatus('Deterministic AST DAG verified clean. Pipeline unlocked for translation.');
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      setDagResult(data);
+      if (data.hasLoop) {
+        setDagApproved(false);
+        setStatusMessage(
+          `Circular dependency detected (${data.cycles.join(', ')}). Human-in-the-loop approval required before translation.`
+        );
+      } else {
+        setDagApproved(true);
+        setStatusMessage('DAG lineage verified cleanly (0 circular loops). Ready for dbt translation.');
       }
     } catch (err) {
-      setShowDagModal(false);
-      showStatus(
-        `Backend DAG Error (${err.message}). Verify Codespaces Port 8000 is running & Public.`,
-        true
-      );
+      setStatusMessage(`DAG Analyzer Error: ${err.message}. Verify ⚙️ Orchestrator URL.`);
     } finally {
       setIsDagLoading(false);
     }
   };
 
-  const applyDagFix = () => {
-    if (dagData && dagData.suggestedCodeFix) {
-      setSourceCode(dagData.suggestedCodeFix);
-      setDagStatus('clean');
-      setShowDagModal(false);
-      showStatus('✅ Architectural fix applied. Pipeline unlocked for translation.');
+  const handleApproveSuggestedFix = () => {
+    if (dagResult?.suggestedCodeFix) {
+      setSourceCode(dagResult.suggestedCodeFix);
     }
+    setDagApproved(true);
+    setDagResult((prev) => (prev ? { ...prev, hasLoop: false } : null));
+    setStatusMessage('Human-in-the-loop fix applied and approved. Ready to run dbt translation.');
   };
 
-  // 2. Server-Side Transpilation via FastAPI Orchestrator (reads backend/prompts/02_dbt_transpiler.md)
-  const handleTranspile = async () => {
-    if (dagStatus !== 'clean') {
-      return showStatus('Pipeline Blocked: Please Analyze DAG and resolve architecture risks first.', true);
+  const handleRunTranspile = async () => {
+    if (!sourceCode.trim()) return;
+    if (dagResult?.hasLoop && !dagApproved) {
+      setStatusMessage('Please approve or resolve the circular DAG loop before running dbt translation.');
+      return;
     }
 
-    setIsLoading(true);
-    setGeneratedModels([]);
-    setSelectedModelIdx(0);
-    resetGeneratedStates();
-    showStatus('');
-
-    const targetLabel = DB_TARGETS.find((t) => t.id === targetDb)?.label || targetDb;
+    setIsTranspiling(true);
+    setLastPrUrl('');
+    setIsSelfHealed(false);
+    setValidationResult(null);
+    setStatusMessage(`Orchestrating dbt translation for ${currentTarget.label}...`);
 
     try {
-      const response = await fetch(`${getCleanBackendUrl()}/api/v1/transpile`, {
+      const baseUrl = backendUrl.replace(/\/+$/, '');
+      const res = await fetch(`${baseUrl}/api/v1/transpile`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           oracle_sql: sourceCode,
-          target_id: targetDb,
-          target_label: targetLabel,
-          simulate_drift: simulateDrift
-        })
+          target_id: targetId,
+          target_label: currentTarget.label,
+          simulate_drift: simulateDrift,
+        }),
       });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
 
-      if (!response.ok) {
-        const errBody = await response.json().catch(() => ({}));
-        throw new Error(errBody.detail || `Backend returned HTTP ${response.status}`);
+      const generatedModels = data.models || [];
+      setModels(generatedModels);
+      setActiveModelIdx(0);
+      setParityTestSql(data.parityTestSql || '');
+      setAdvisory(data.advisory || '');
+      setStatusMessage(
+        `dbt Translation complete: synthesized ${generatedModels.length} model(s) for ${currentTarget.label}.`
+      );
+    } catch (err) {
+      setStatusMessage(`Orchestrator Transpile Error: ${err.message}`);
+    } finally {
+      setIsTranspiling(false);
+    }
+  };
+
+  const runValidationCheck = async (overrideModels, overrideFiles, overrideSimulateDrift) => {
+    const activeModels = overrideModels || models;
+    if (!activeModels.length) {
+      setStatusMessage('Generate dbt models on Tab 1 first before running compiler validation.');
+      return;
+    }
+
+    setIsValidating(true);
+    setTerminalLogs(['[info] Invoking server-side sqlglot AST + dbt deps + dbt parse compiler gate...']);
+
+    try {
+      const baseUrl = backendUrl.replace(/\/+$/, '');
+      const res = await fetch(`${baseUrl}/api/v1/validate-bundle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          oracle_sql: sourceCode,
+          target_platform: currentTarget.label,
+          folder_prefix: cleanFolderPrefix,
+          models: activeModels,
+          files: overrideFiles || projectFiles,
+          simulate_drift: overrideSimulateDrift !== undefined ? overrideSimulateDrift : simulateDrift,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+
+      setValidationResult(data);
+      if (data.hasDrift) {
+        setTerminalLogs([
+          `[warn] ${data.terminalDriftLog || 'Drift detected by compiler gate.'}`,
+          `[info] Click '⚡ Self-Heal Code' to resolve the issue and re-verify via dbt parse.`,
+        ]);
+        setStatusMessage(`Drift caught (${data.driftType}). Click ⚡ Self-Heal Code to remediate.`);
+
+        if (autoHealEnabled) {
+          await handleSelfHeal(data);
+        }
+      } else {
+        setTerminalLogs([
+          `[pass] sqlglot AST (${currentTarget.label}) + dbt parse passed cleanly across ${activeModels.length} model(s).`,
+          '[pass] 0 syntax, YAML schema, or source/ref lineage errors detected.',
+        ]);
+        setStatusMessage('Deterministic Gate Passed: DBT PARSE VERIFIED (100.00%).');
+      }
+    } catch (err) {
+      setTerminalLogs([`[error] Validation Gate Error: ${err.message}`]);
+      setStatusMessage(`Validation Error: ${err.message}`);
+    } finally {
+      setIsValidating(false);
+    }
+  };
+
+  const handleSelfHeal = async (explicitValidation) => {
+    const activeVal = explicitValidation || validationResult;
+    if (!activeVal || !models.length) return;
+
+    setIsHealing(true);
+    setTerminalLogs((prev) => [
+      ...prev,
+      `[heal] ${activeVal.terminalHealLog || 'Applying AI remediation and re-running dbt parse...'}`,
+    ]);
+
+    try {
+      const baseUrl = backendUrl.replace(/\/+$/, '');
+      const res = await fetch(`${baseUrl}/api/v1/self-heal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          oracle_sql: sourceCode,
+          target_platform: currentTarget.label,
+          folder_prefix: cleanFolderPrefix,
+          models,
+          parity_test_sql: parityTestSql,
+          drift_type: activeVal.driftType || 'COMPILER_DBT_PARSE_ERROR',
+          heal_action: activeVal.healAction || 'Fix SQL and YAML schema',
+          terminal_drift_log: activeVal.terminalDriftLog || '',
+        }),
+      });
+      const healed = await res.json();
+      if (!res.ok) throw new Error(healed.detail || `HTTP ${res.status}`);
+
+      const patchedModels = healed.models || models;
+      const patchedParity = healed.parityTestSql || parityTestSql;
+      setModels(patchedModels);
+      setParityTestSql(patchedParity);
+      setIsSelfHealed(true);
+
+      const profileName = `oracle_${targetId}_wh`;
+      const updatedFiles = {
+        'dbt_project.yml': [
+          "name: 'oracle_modernised_warehouse'",
+          "version: '1.0.0'",
+          'config-version: 2',
+          `profile: '${profileName}'`,
+          `model-paths: ["${cleanFolderPrefix}"]`,
+          'test-paths: ["tests"]',
+          '',
+        ].join('\n'),
+        'packages.yml': [
+          'packages:',
+          '  - package: dbt-labs/dbt_utils',
+          "    version: ['>=1.1.1', '<2.0.0']",
+          '',
+        ].join('\n'),
+      };
+      patchedModels.forEach((m) => {
+        const layer = m.layer || 'marts';
+        const name = m.name || 'stg_oracle_model';
+        updatedFiles[`${cleanFolderPrefix}/${layer}/${name}.sql`] = m.sql || '';
+        if (m.yaml) {
+          updatedFiles[`${cleanFolderPrefix}/${layer}/schema_${name}.yml`] = m.yaml;
+        }
+      });
+      if (patchedParity && patchedModels.length > 0) {
+        updatedFiles[`tests/assert_parity_${patchedModels[0].name}.sql`] = patchedParity;
       }
 
-      const parsed = await response.json();
+      await runValidationCheck(patchedModels, updatedFiles, false);
+    } catch (err) {
+      setTerminalLogs((prev) => [...prev, `[error] Self-Heal Error: ${err.message}`]);
+      setStatusMessage(`Self-Heal Error: ${err.message}`);
+    } finally {
+      setIsHealing(false);
+    }
+  };
 
-      const modelsList = (parsed.models || []).map((m) => ({
-        name: (m.name || 'stg_oracle_model').replace(/[^a-z0-9_]/gi, '').toLowerCase(),
-        layer: m.layer || 'marts',
-        sql: formatMultiline(m.sql || ''),
-        yaml: formatMultiline(m.yaml || '')
+  const handleSwitchTab = (tab) => {
+    setActiveTab(tab);
+    if (tab === 'validation' && models.length > 0 && !validationResult && !isValidating) {
+      runValidationCheck();
+    }
+  };
+
+  const handleDownloadZip = () => {
+    const blob = buildZipBlob(projectFiles);
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `oracle_dbt_${targetId}_bundle.zip`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.URL.revokeObjectURL(url);
+    setStatusMessage(`Downloaded dbt project bundle (oracle_dbt_${targetId}_bundle.zip).`);
+  };
+
+  const handleTestBackendHealth = async () => {
+    setHealthStatus({ loading: true, text: 'Checking server...' });
+    try {
+      const clean = tempBackendUrl.trim().replace(/\/+$/, '');
+      const res = await fetch(`${clean}/`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setHealthStatus({
+        ok: true,
+        text: `Connected (v${data.version}) | Key: ${data.serverKeyConfigured ? 'Active' : 'Missing'} | STTM: ${
+          data.sttmIngestionEnabled ? 'Enabled' : 'No'
+        } | Prompts: ${(data.promptRegistry || []).length}`,
+      });
+    } catch (err) {
+      setHealthStatus({ ok: false, text: `Connection failed: ${err.message}` });
+    }
+  };
+
+  const handleSaveOrchestrator = () => {
+    const clean = tempBackendUrl.trim().replace(/\/+$/, '') || DEFAULT_BACKEND_URL;
+    setBackendUrl(clean);
+    setSimulateDrift(tempSimulateDrift);
+    localStorage.setItem('oma_backend_url', clean);
+    localStorage.setItem('backendUrl', clean);
+    localStorage.setItem('orchestratorUrl', clean);
+    localStorage.setItem('oma_simulate_drift', String(tempSimulateDrift));
+    setShowOrchestratorModal(false);
+    setStatusMessage(`Saved Orchestrator settings (${clean}).`);
+  };
+
+  const handleCreateGithubPr = async () => {
+    if (!ghToken.trim() || !ghRepo.trim()) {
+      setStatusMessage('Provide both a GitHub token and repository (owner/repo) to open a Pull Request.');
+      return;
+    }
+    if (!models.length) {
+      setStatusMessage('Run dbt Translation first before creating a Pull Request.');
+      return;
+    }
+
+    setIsCreatingPr(true);
+    try {
+      const headers = {
+        Authorization: `Bearer ${ghToken.trim()}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+      };
+      const repoPath = ghRepo.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\/+$/, '');
+
+      const refRes = await fetch(`https://api.github.com/repos/${repoPath}/git/ref/heads/${ghBaseBranch.trim()}`, {
+        headers,
+      });
+      const refData = await refRes.json();
+      if (!refRes.ok) throw new Error(refData.message || 'Could not read base branch.');
+      const baseSha = refData.object.sha;
+
+      const commitRes = await fetch(`https://api.github.com/repos/${repoPath}/git/commits/${baseSha}`, { headers });
+      const commitData = await commitRes.json();
+      const baseTreeSha = commitData.tree.sha;
+
+      const treeItems = Object.entries(projectFiles).map(([path, content]) => ({
+        path,
+        mode: '100644',
+        type: 'blob',
+        content,
       }));
 
-      const cleanParitySql = formatMultiline(parsed.parityTestSql || '');
-      const detectedImperative = detectImperativeConstructs(sourceCode);
-      const finalAdvisory =
-        parsed.advisory ||
-        (detectedImperative.length > 0
-          ? `Declarative Refactoring Notice: Legacy imperative constructs (${detectedImperative.join(', ')}) were converted into set-based dbt SQL models, schema.yml assertions, and singular parity tests.`
-          : null);
-
-      setGeneratedModels(modelsList);
-      setSelectedModelIdx(0);
-      setParityTestSql(cleanParitySql);
-      setArchitecturalAdvisory(finalAdvisory);
-
-      const bundle = buildDbtProjectBundle(modelsList, cleanParitySql, targetDb, modelFolderPrefix);
-      setScaffoldTree(renderAsciiTreeFromBundle(bundle));
-
-      showStatus(
-        `Server-side translation complete (${modelsList.length} dbt model${modelsList.length > 1 ? 's' : ''}) for ${targetLabel}.`
-      );
-    } catch (err) {
-      showStatus(`Orchestrator Transpile Error: ${err.message}`, true);
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  // 3. Deterministic Compiler Gate (sqlglot + dbt parse) + Server Semantic Audit
-  const handleAnalyzeArchitecture = async () => {
-    if (generatedModels.length === 0) return;
-
-    setIsAnalyzing(true);
-    setValidationRun(true);
-    setAnalysisResult(null);
-    setAiSelfHealing(false);
-    showStatus('');
-
-    const targetLabel = DB_TARGETS.find((t) => t.id === targetDb)?.label || targetDb;
-    const bundle = buildDbtProjectBundle(generatedModels, parityTestSql, targetDb, modelFolderPrefix);
-
-    try {
-      const gateRes = await fetch(`${getCleanBackendUrl()}/api/v1/validate-bundle`, {
+      const newTreeRes = await fetch(`https://api.github.com/repos/${repoPath}/git/trees`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          oracle_sql: sourceCode,
-          target_platform: targetLabel,
-          folder_prefix: getNormalizedPrefix(modelFolderPrefix),
-          models: generatedModels,
-          files: bundle,
-          simulate_drift: simulateDrift
-        })
+        headers,
+        body: JSON.stringify({ base_tree: baseTreeSha, tree: treeItems }),
       });
+      const newTreeData = await newTreeRes.json();
+      if (!newTreeRes.ok) throw new Error(newTreeData.message || 'Failed creating Git tree.');
 
-      if (!gateRes.ok) {
-        const errBody = await gateRes.json().catch(() => ({}));
-        throw new Error(errBody.detail || `Validation gate HTTP ${gateRes.status}`);
-      }
-
-      const parsedJson = await gateRes.json();
-      Object.keys(parsedJson).forEach((key) => {
-        if (typeof parsedJson[key] === 'string') {
-          parsedJson[key] = formatMultiline(parsedJson[key]);
-        }
-      });
-
-      setAnalysisResult(parsedJson);
-      showStatus(
-        parsedJson.hasDrift
-          ? `Drift caught (${parsedJson.driftType}). Review remediation diff before applying.`
-          : 'Deterministic Compiler Gate (sqlglot + dbt parse) + Semantic Audit verified clean.'
-      );
-    } catch (err) {
-      setValidationRun(false);
-      showStatus(
-        `Validation Error (${err.message}). Verify Codespaces Port 8000 is running & Public.`,
-        true
-      );
-    } finally {
-      setIsAnalyzing(false);
-    }
-  };
-
-  // 4. Server-Side Self Healing + Automatic `dbt parse` Re-Verification
-  const triggerSelfHealingRemediation = async () => {
-    if (generatedModels.length === 0 || !analysisResult?.hasDrift) return;
-    setIsRemediating(true);
-
-    const targetLabel = DB_TARGETS.find((t) => t.id === targetDb)?.label || targetDb;
-
-    try {
-      const response = await fetch(`${getCleanBackendUrl()}/api/v1/self-heal`, {
+      const newCommitRes = await fetch(`https://api.github.com/repos/${repoPath}/git/commits`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
-          oracle_sql: sourceCode,
-          target_platform: targetLabel,
-          folder_prefix: getNormalizedPrefix(modelFolderPrefix),
-          models: generatedModels,
-          parity_test_sql: parityTestSql,
-          drift_type: analysisResult.driftType || 'SEMANTIC_DRIFT',
-          heal_action: analysisResult.healAction || 'Patch SQL semantics',
-          terminal_drift_log: analysisResult.terminalDriftLog || ''
-        })
+          message: ghPrTitle,
+          tree: newTreeData.sha,
+          parents: [baseSha],
+        }),
       });
+      const newCommitData = await newCommitRes.json();
+      if (!newCommitRes.ok) throw new Error(newCommitData.message || 'Failed creating commit.');
 
-      if (!response.ok) {
-        const errBody = await response.json().catch(() => ({}));
-        throw new Error(errBody.detail || `Self-heal HTTP ${response.status}`);
-      }
-
-      const parsed = await response.json();
-      const healBanner = `/* [AI SELF-HEALED | Fix: ${analysisResult.healAction}] */`;
-      const patchedModels = (parsed.models || []).map((m) => {
-        const cleanSql = formatMultiline(m.sql || '');
-        return {
-          name: (m.name || 'stg_oracle_model').replace(/[^a-z0-9_]/gi, '').toLowerCase(),
-          layer: m.layer || 'marts',
-          sql: cleanSql.startsWith('/* [AI') ? cleanSql : `${healBanner}\n${cleanSql}`,
-          yaml: formatMultiline(m.yaml || '')
-        };
+      const branchClean = `${ghBranchName.trim()}-${Date.now().toString().slice(-4)}`;
+      const createRefRes = await fetch(`https://api.github.com/repos/${repoPath}/git/refs`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          ref: `refs/heads/${branchClean}`,
+          sha: newCommitData.sha,
+        }),
       });
+      const createRefData = await createRefRes.json();
+      if (!createRefRes.ok) throw new Error(createRefData.message || 'Failed creating branch.');
 
-      const updatedParitySql = parsed.parityTestSql ? formatMultiline(parsed.parityTestSql) : parityTestSql;
+      const prRes = await fetch(`https://api.github.com/repos/${repoPath}/pulls`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          title: ghPrTitle,
+          head: branchClean,
+          base: ghBaseBranch.trim(),
+          body: `Automated dbt migration bundle generated for **${currentTarget.label}**.\n\n- Models synthesized: ${models.length}\n- Folder path: \`${cleanFolderPrefix}\`\n- Static Gate: \`sqlglot\` AST + \`dbt parse\``,
+        }),
+      });
+      const prData = await prRes.json();
+      if (!prRes.ok) throw new Error(prData.message || 'Failed opening Pull Request.');
 
-      if (patchedModels.length > 0) {
-        setGeneratedModels(patchedModels);
-        setSelectedModelIdx(0);
-        setParityTestSql(updatedParitySql);
-        const bundle = buildDbtProjectBundle(patchedModels, updatedParitySql, targetDb, modelFolderPrefix);
-        setScaffoldTree(renderAsciiTreeFromBundle(bundle));
-      }
-
-      setIsSelfHealedCode(true);
-      setAiSelfHealing(true);
-      showStatus(
-        `Self-Healing complete & re-verified via dbt parse (${parsed.compilerReVerified ? 'PASSED' : 'Check syntax'}).`
-      );
+      setLastPrUrl(prData.html_url);
+      setShowGithubModal(false);
+      setStatusMessage(`Pull Request #${prData.number} created cleanly!`);
     } catch (err) {
-      showStatus(`Self-Healing Error: ${err.message}`, true);
+      setStatusMessage(`GitHub PR Error: ${err.message}`);
     } finally {
-      setIsRemediating(false);
+      setIsCreatingPr(false);
     }
   };
 
-  // 5. GitHub Deploy (Auto-initializes Empty Repos + Layered Paths + Pull Request Option)
-  const encodeBase64 = (str) => {
-    const bytes = new TextEncoder().encode(str);
-    let binary = '';
-    for (let i = 0; i < bytes.byteLength; i++) {
-      binary += String.fromCharCode(bytes[i]);
-    }
-    return btoa(binary);
-  };
-
-  const githubApi = async (path, options = {}) => {
-    const res = await fetch(`https://api.github.com/repos/${gitOwner}/${gitRepo}${path}`, {
-      ...options,
-      headers: {
-        Authorization: `Bearer ${gitToken}`,
-        'Content-Type': 'application/json',
-        ...(options.headers || {})
-      }
-    });
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      const err = new Error(errJson.message || `GitHub API HTTP ${res.status}`);
-      err.status = res.status;
-      throw err;
-    }
-    return res.json();
-  };
-
-  const pushFileToBranch = async (repoPath, fileContent, branchName) => {
-    const encodedPath = repoPath
-      .split('/')
-      .map((seg) => encodeURIComponent(seg))
-      .join('/');
-    let sha = null;
-    try {
-      const existing = await githubApi(`/contents/${encodedPath}?ref=${encodeURIComponent(branchName)}`);
-      sha = existing.sha;
-    } catch (e) {}
-
-    const body = {
-      message: `feat(dbt): migrate ${repoPath} via Oracle Modernisation Accelerator`,
-      content: encodeBase64(fileContent),
-      branch: branchName
-    };
-    if (sha) body.sha = sha;
-
-    await githubApi(`/contents/${encodedPath}`, {
-      method: 'PUT',
-      body: JSON.stringify(body)
-    });
-  };
-
-  const handleDeployToGit = async () => {
-    if (generatedModels.length === 0) return showStatus('No dbt models to deploy.', true);
-    if (!gitToken || !gitOwner || !gitRepo) {
-      setShowGitModal(true);
-      return showStatus('Please configure GitHub credentials first.', true);
-    }
-
-    setIsDeploying(true);
-    setLastPrUrl('');
-    showStatus('Inspecting repository & preparing dbt project bundle...');
-
-    try {
-      const repoInfo = await githubApi('');
-      const defaultBranch = repoInfo.default_branch || 'main';
-      let targetBranch = defaultBranch;
-      let baseSha = null;
-
-      try {
-        const refInfo = await githubApi(`/git/ref/heads/${encodeURIComponent(defaultBranch)}`);
-        baseSha = refInfo.object.sha;
-      } catch (refErr) {
-        if (refErr.status === 409 || refErr.status === 404) {
-          const initRes = await githubApi('/contents/README.md', {
-            method: 'PUT',
-            body: JSON.stringify({
-              message: 'chore: initialize repository for dbt migration',
-              content: encodeBase64(
-                '# Oracle Modernisation dbt Repository\nInitialized automatically by Oracle Modernisation Accelerator.\n'
-              )
-            })
-          });
-          baseSha = initRes.commit?.sha;
-        } else {
-          throw refErr;
-        }
-      }
-
-      if (gitUsePr && baseSha) {
-        const primarySlug = generatedModels[0]?.name || 'oracle_migration';
-        targetBranch = `dbt-migration/${primarySlug}-${Date.now().toString().slice(-4)}`;
-
-        await githubApi('/git/refs', {
-          method: 'POST',
-          body: JSON.stringify({ ref: `refs/heads/${targetBranch}`, sha: baseSha })
-        });
-      }
-
-      const bundle = buildDbtProjectBundle(generatedModels, parityTestSql, targetDb, modelFolderPrefix);
-      for (const [repoPath, content] of Object.entries(bundle)) {
-        await pushFileToBranch(repoPath, content, targetBranch);
-      }
-
-      if (gitUsePr && baseSha) {
-        const pr = await githubApi('/pulls', {
-          method: 'POST',
-          body: JSON.stringify({
-            title: `feat(dbt): Migrate ${generatedModels.map((m) => m.name).join(', ')} from Oracle PL/SQL`,
-            head: targetBranch,
-            base: defaultBranch,
-            body: `### Automated Oracle PL/SQL → dbt Migration\n- **Target Warehouse:** ${DB_TARGETS.find((t) => t.id === targetDb)?.label}\n- **Models Generated:** ${generatedModels.length}\n- **Static Semantic Readiness:** ${aiSelfHealing ? '100.00% (Self-Healed & dbt parse verified)' : analysisResult?.parityScore || 'Verified'}\n- **Included Artifacts:** \`dbt_project.yml\`, layered models, \`schema.yml\` tests, and singular parity test.`
-          })
-        });
-        setLastPrUrl(pr.html_url);
-        showStatus(`✅ Opened Pull Request #${pr.number} on ${gitOwner}/${gitRepo} with ${Object.keys(bundle).length} files!`);
-      } else {
-        showStatus(`✅ Committed ${Object.keys(bundle).length} dbt project files directly to ${defaultBranch}!`);
-      }
-    } catch (err) {
-      showStatus(`GitHub Deployment Error: ${err.message}`, true);
-    } finally {
-      setIsDeploying(false);
-    }
-  };
-
-  const activeModel = generatedModels[selectedModelIdx] || { name: 'stg_oracle_model', layer: 'marts', sql: '', yaml: '' };
-  const hasGeneratedCode = generatedModels.length > 0;
-  const isDriftDetected = analysisResult?.hasDrift;
-  const canReset = Boolean(sourceCode || hasGeneratedCode || dagStatus !== 'pending');
-  const displayPrefix = getNormalizedPrefix(modelFolderPrefix);
+  const activeModel = models[activeModelIdx] || null;
 
   return (
-    <div className="min-h-screen bg-[#070b14] text-slate-100 flex flex-col font-sans selection:bg-cyan-500">
-      <header className="border-b border-slate-800 bg-[#0c1220] px-6 py-3.5 flex justify-between items-center sticky top-0 z-40">
+    <div className="min-h-screen bg-[#0b101b] text-slate-100 flex flex-col font-sans">
+      <header className="bg-[#0f172a] border-b border-slate-800 px-6 py-3.5 flex flex-wrap justify-between items-center gap-4">
         <div>
-          <h1 className="text-base font-bold text-white flex items-center gap-1.5">
-            Oracle <span className="text-indigo-400">Modernisation Accelerator</span>
-            <span className="text-[10px] font-mono bg-emerald-950/80 text-emerald-300 border border-emerald-700/50 px-2 py-0.5 rounded-full ml-1">
-              v3.1 Server Orchestrator
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-lg font-extrabold tracking-tight">
+              <span className="text-white">Oracle </span>
+              <span className="text-indigo-400">Modernisation Accelerator</span>
+            </h1>
+            <span className="bg-emerald-950/80 text-emerald-400 border border-emerald-800/70 text-[11px] font-semibold px-2.5 py-0.5 rounded-full">
+              v3.2 Server Orchestrator
             </span>
-          </h1>
-          <p className="text-[11px] text-slate-400">PL/SQL & Packages ➔ Cloud-Native & dbt-oracle Architectures</p>
-        </div>
-        <div className="flex gap-2 items-center">
-          <div className="bg-[#111928] border border-slate-800 p-1 rounded-xl flex gap-1 mx-2">
-            <button onClick={() => setActiveTab('transpiler')} className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 ${activeTab === 'transpiler' ? 'bg-indigo-600 text-white' : 'text-slate-400'}`}>
-              <span>1. Code Conversion</span>
-              {isSelfHealedCode && <span className="w-2 h-2 rounded-full bg-emerald-400" />}
-            </button>
-            <button onClick={() => setActiveTab('scaffolder')} className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 ${activeTab === 'scaffolder' ? 'bg-indigo-600 text-white' : 'text-slate-400'}`}>
-              <span>📁 2. dbt Scaffolder</span>
-            </button>
-            <button onClick={() => setActiveTab('dualrun')} className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 ${activeTab === 'dualrun' ? 'bg-indigo-600 text-white' : 'text-slate-400'}`}>
-              <span>🛡️ 3. Dual Run Validation</span>
-              {hasGeneratedCode && !validationRun && <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />}
-            </button>
           </div>
-          <button onClick={() => setShowGitModal(true)} className="bg-slate-800 border border-slate-700 px-3 py-1.5 rounded-xl text-xs text-slate-300">
-            🐙 GitHub {gitUsePr ? '(PR)' : '(Direct)'}
+          <p className="text-xs text-slate-400 mt-0.5">
+            PL/SQL, Packages &amp; STTM Spreadsheets → Cloud-Native &amp; dbt-oracle Architectures
+          </p>
+        </div>
+
+        <nav className="flex items-center bg-[#111928] p-1 rounded-xl border border-slate-800 gap-1">
+          <button
+            onClick={() => handleSwitchTab('transpiler')}
+            className={`px-4 py-1.5 rounded-lg text-xs font-semibold transition ${
+              activeTab === 'transpiler' ? 'bg-indigo-600 text-white shadow' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            1. Code Conversion
           </button>
-          <button onClick={() => setShowConfigModal(true)} className="bg-slate-800 border border-slate-700 px-3 py-1.5 rounded-xl text-xs text-slate-300">
-            ⚙️ Orchestrator {simulateDrift ? '• Drift Sim' : ''}
+          <button
+            onClick={() => handleSwitchTab('scaffolder')}
+            className={`px-4 py-1.5 rounded-lg text-xs font-semibold transition ${
+              activeTab === 'scaffolder' ? 'bg-indigo-600 text-white shadow' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            📁 2. dbt Scaffolder
+          </button>
+          <button
+            onClick={() => handleSwitchTab('validation')}
+            className={`px-4 py-1.5 rounded-lg text-xs font-semibold transition ${
+              activeTab === 'validation' ? 'bg-indigo-600 text-white shadow' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            🛡️ 3. Dual Run Validation
+          </button>
+        </nav>
+
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowGithubModal(true)}
+            className="bg-[#111928] hover:bg-slate-800 text-slate-200 border border-slate-700 px-3.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5"
+          >
+            <span>🐙 GitHub (PR)</span>
+          </button>
+          <button
+            onClick={() => {
+              setTempBackendUrl(backendUrl);
+              setTempSimulateDrift(simulateDrift);
+              setHealthStatus(null);
+              setShowOrchestratorModal(true);
+            }}
+            className="bg-[#111928] hover:bg-slate-800 text-slate-200 border border-slate-700 px-3.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5"
+          >
+            <span>⚙️ Orchestrator</span>
           </button>
         </div>
       </header>
 
       {statusMessage && (
-        <div className={`px-6 py-2.5 text-xs flex justify-between items-center ${isError ? 'bg-rose-950 border-b border-rose-800 text-rose-200' : 'bg-slate-900 border-b border-cyan-900/50 text-cyan-300'}`}>
+        <div className="bg-cyan-950/60 border-b border-cyan-800/60 px-6 py-2.5 text-xs text-cyan-200 flex justify-between items-center">
           <div className="flex items-center gap-3">
             <span>{statusMessage}</span>
             {lastPrUrl && (
-              <a href={lastPrUrl} target="_blank" rel="noreferrer" className="underline font-bold text-emerald-300 hover:text-emerald-200">
+              <a
+                href={lastPrUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="underline font-bold text-emerald-300 hover:text-emerald-200"
+              >
                 Open Pull Request ↗
               </a>
             )}
           </div>
-          <button onClick={() => setStatusMessage('')}>✕</button>
+          <button onClick={() => setStatusMessage('')} className="text-slate-400 hover:text-white">
+            ✕
+          </button>
         </div>
       )}
 
       {activeTab === 'transpiler' && (
         <main className="flex-1 flex flex-col p-6 gap-4 w-full mx-auto">
-          <div className="flex justify-between bg-[#111928] p-3 rounded-xl border border-slate-800 items-center">
-            <div className="flex gap-2 items-center">
+          <div className="flex flex-wrap justify-between bg-[#111928] p-3 rounded-xl border border-slate-800 items-center gap-3">
+            <div className="flex flex-wrap gap-2 items-center">
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".sql,.pls,.pkb,.pks,.txt"
+                accept=".sql,.pls,.pkb,.pks,.txt,.csv,.xlsx"
                 onChange={handleFileUpload}
                 className="hidden"
               />
@@ -854,7 +797,7 @@ models:
                 onClick={() => fileInputRef.current?.click()}
                 className="bg-slate-800 text-slate-200 border border-slate-700 hover:bg-slate-700 px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5"
               >
-                <span>📂 Upload .sql / .pkb</span>
+                <span>📂 Upload SQL / STTM (.csv, .xlsx)</span>
               </button>
 
               <button
@@ -862,415 +805,536 @@ models:
                 disabled={isDagLoading || !sourceCode.trim()}
                 className="bg-slate-800 text-cyan-400 border border-cyan-900/50 hover:bg-slate-700 disabled:opacity-50 px-5 py-2 rounded-lg text-xs font-bold shadow-md flex items-center gap-2"
               >
-                {isDagLoading ? 'Running sqlglot AST...' : '🕸️ Analyze DAG & Dependencies'}
-              </button>
-
-              <button
-                onClick={handleTranspile}
-                disabled={isLoading || dagStatus !== 'clean'}
-                className={`${dagStatus === 'clean' ? 'bg-indigo-600 hover:bg-indigo-500' : 'bg-slate-800 opacity-50 cursor-not-allowed'} text-white px-5 py-2 rounded-lg text-xs font-bold shadow-md flex items-center gap-2`}
-              >
-                {isLoading ? 'Orchestrating on Server...' : dagStatus === 'clean' ? '▷ Run dbt Translation' : '🔒 Locked: Analyze DAG First'}
+                <span>{isDagLoading ? 'Analyzing DAG...' : '🕸️ Analyze DAG & Dependencies'}</span>
               </button>
             </div>
 
-            <div className="flex gap-2 items-center">
-              {hasGeneratedCode && (
-                <button
-                  onClick={handleDownloadZip}
-                  className="bg-emerald-950/70 text-emerald-300 border border-emerald-700/60 hover:bg-emerald-900/60 px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <span>📦 Download .zip</span>
-                </button>
-              )}
-              <button
-                onClick={handleResetWorkspace}
-                disabled={!canReset || isLoading || isDagLoading}
-                className="bg-slate-800/80 text-slate-300 border border-slate-700 hover:bg-rose-950/60 hover:text-rose-200 hover:border-rose-800 disabled:opacity-40 disabled:pointer-events-none px-4 py-2 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5"
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-slate-400 font-medium">Target:</span>
+              <select
+                value={targetId}
+                onChange={(e) => setTargetId(e.target.value)}
+                className="bg-slate-900 text-indigo-300 border border-indigo-800/60 rounded-lg px-3 py-2 text-xs font-semibold"
               >
-                <span>↻ Reset</span>
+                {TARGET_PLATFORMS.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                onClick={handleRunTranspile}
+                disabled={isTranspiling || !sourceCode.trim()}
+                className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white px-5 py-2 rounded-lg text-xs font-bold shadow-md"
+              >
+                {isTranspiling ? 'Synthesizing dbt Models...' : '▷ Run dbt Translation'}
+              </button>
+
+              <button
+                onClick={handleReset}
+                className="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 px-3 py-2 rounded-lg text-xs font-semibold"
+              >
+                ↻ Reset
               </button>
             </div>
           </div>
 
-          {architecturalAdvisory && (
-            <div className="bg-amber-950/40 border border-amber-700/50 rounded-xl px-4 py-3 text-xs text-amber-200 flex items-start justify-between gap-3">
-              <div className="flex items-start gap-2.5">
-                <span className="text-amber-400 text-sm leading-none mt-0.5">💡</span>
-                <div>
-                  <span className="font-bold text-amber-300 uppercase tracking-wider text-[10px] block mb-0.5">
-                    Architectural Advisory — Declarative dbt Paradigm Shift
-                  </span>
-                  <p className="text-amber-100/90 leading-relaxed">{architecturalAdvisory}</p>
+          {dagResult && (
+            <div
+              className={`p-4 rounded-xl border text-xs ${
+                dagResult.hasLoop && !dagApproved
+                  ? 'bg-rose-950/40 border-rose-800/70 text-rose-200'
+                  : 'bg-emerald-950/30 border-emerald-800/60 text-emerald-200'
+              }`}
+            >
+              <div className="flex flex-wrap justify-between items-center gap-2">
+                <div className="font-bold text-sm">
+                  {dagResult.hasLoop && !dagApproved
+                    ? `⚠️ Circular DAG Loop Detected: ${dagResult.cycles.join(', ')}`
+                    : '✅ Deterministic Lineage Check Passed (Acyclic DAG)'}
                 </div>
+                {dagResult.hasLoop && !dagApproved && (
+                  <button
+                    onClick={handleApproveSuggestedFix}
+                    className="bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-1.5 rounded-lg text-xs font-bold"
+                  >
+                    ✓ Approve &amp; Apply Refactored SQL
+                  </button>
+                )}
               </div>
-              <button onClick={() => setArchitecturalAdvisory(null)} className="text-amber-400 hover:text-amber-200 text-xs">✕</button>
+
+              {dagResult.edges && Object.keys(dagResult.edges).length > 0 && (
+                <div className="mt-2 text-slate-300 font-mono text-[11px]">
+                  Lineage Edges:{' '}
+                  {Object.entries(dagResult.edges)
+                    .map(([node, deps]) => `${node} ← [${deps.join(', ')}]`)
+                    .join('  |  ')}
+                </div>
+              )}
+
+              {dagResult.suggestedCodeFix && !dagApproved && (
+                <pre className="mt-3 bg-[#0b101b] p-3 rounded-lg border border-slate-800 text-slate-200 overflow-x-auto font-mono text-[11px]">
+                  {dagResult.suggestedCodeFix}
+                </pre>
+              )}
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-4 flex-1">
-            <div className="flex flex-col bg-[#111928] rounded-xl border border-slate-800">
-              <div className="bg-[#0c1220] p-3 border-b border-slate-800 flex justify-between items-center">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-semibold text-slate-400">INPUT: Oracle PL/SQL</span>
-                  {uploadedFileName && (
-                    <span className="text-[10px] font-mono text-indigo-300 bg-indigo-950/70 px-2 py-0.5 rounded border border-indigo-800/60">
-                      {uploadedFileName}
-                    </span>
-                  )}
-                </div>
-                {dagStatus === 'clean' && <span className="bg-emerald-500/15 text-emerald-300 text-[10px] px-2 py-0.5 rounded border border-emerald-500/30">✓ AST DAG Verified</span>}
+          {advisory && (
+            <div className="bg-indigo-950/40 border border-indigo-800/60 rounded-xl p-4 text-xs text-indigo-100">
+              <div className="font-bold text-indigo-300 mb-1">
+                💡 Architectural Advisory — Declarative dbt Paradigm Shift
               </div>
-              <textarea value={sourceCode} onChange={handleSourceChange} className="w-full flex-1 p-4 bg-transparent font-mono text-xs text-slate-200 outline-none focus:ring-1 ring-indigo-500/50 rounded-b-xl transition-all" placeholder="Paste or upload an Oracle View, Stored Procedure, or multi-procedure PL/SQL Package..." spellCheck={false} />
+              <p className="leading-relaxed text-slate-200">{advisory}</p>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 flex-1 min-h-[520px]">
+            <div className="bg-[#111928] border border-slate-800 rounded-xl flex flex-col overflow-hidden">
+              <div className="px-4 py-2.5 bg-[#0f172a] border-b border-slate-800 flex justify-between items-center">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                  SOURCE: Oracle PL/SQL or STTM Specification
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  {sourceCode.trimStart().startsWith('-- @STTM_SPEC_V1') ? 'Mode: STTM Spreadsheet' : 'Mode: Oracle SQL'}
+                </span>
+              </div>
+              <textarea
+                value={sourceCode}
+                onChange={(e) => setSourceCode(e.target.value)}
+                placeholder="Paste Oracle SQL / PL/SQL here, or upload a .sql, .pkb, .csv, or .xlsx file..."
+                spellCheck={false}
+                className="flex-1 w-full bg-[#0b101b] text-slate-200 p-4 font-mono text-xs leading-relaxed focus:outline-none resize-none"
+              />
             </div>
 
             <div className="flex flex-col gap-4">
-              <div className="flex flex-col bg-[#111928] rounded-xl border border-slate-800 flex-1">
-                <div className="bg-[#0c1220] p-3 border-b border-slate-800 flex justify-between items-center flex-wrap gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-semibold text-cyan-400">TARGET:</span>
-                    <select value={targetDb} onChange={(e) => setTargetDb(e.target.value)} className="bg-slate-900 text-cyan-300 text-xs font-bold px-2 py-1 rounded border border-slate-700 outline-none">
-                      {DB_TARGETS.map((db) => (
-                        <option key={db.id} value={db.id}>{db.label}</option>
-                      ))}
-                    </select>
-                    {hasGeneratedCode && (
-                      <span className="text-[10px] font-mono text-slate-400 bg-slate-900/90 px-2 py-0.5 rounded border border-slate-800">
-                        {displayPrefix}/{activeModel.layer}/{activeModel.name}.sql
-                      </span>
-                    )}
-                  </div>
-
-                  {generatedModels.length > 1 && (
-                    <div className="flex gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800">
-                      {generatedModels.map((m, idx) => (
-                        <button
-                          key={m.name + idx}
-                          onClick={() => setSelectedModelIdx(idx)}
-                          className={`px-2 py-0.5 rounded text-[10px] font-mono ${selectedModelIdx === idx ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-                        >
-                          {m.name}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {isSelfHealedCode && <span className="bg-emerald-500/15 text-emerald-300 text-[10px] px-2.5 py-0.5 rounded border border-emerald-500/30">⚡ Self-Healed</span>}
+              {models.length > 1 && (
+                <div className="flex flex-wrap gap-1.5 bg-[#111928] p-2 rounded-xl border border-slate-800">
+                  {models.map((m, idx) => (
+                    <button
+                      key={`${m.name}-${idx}`}
+                      onClick={() => setActiveModelIdx(idx)}
+                      className={`px-3 py-1 rounded-lg text-xs font-mono font-semibold transition ${
+                        idx === activeModelIdx
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-900 text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      {m.layer}/{m.name}.sql
+                    </button>
+                  ))}
                 </div>
-                <textarea readOnly value={activeModel.sql} className="w-full flex-1 p-4 bg-transparent font-mono text-xs text-cyan-100 outline-none" placeholder="dbt SQL logic will generate here..." spellCheck={false} />
-              </div>
+              )}
 
-              <div className="flex flex-col bg-[#111928] rounded-xl border border-slate-800 flex-1">
-                <div className="bg-[#0c1220] p-3 border-b border-slate-800 flex justify-between items-center">
-                  <span className="text-xs font-semibold text-emerald-400">TARGET: dbt Schema (.yml)</span>
-                  {hasGeneratedCode && (
-                    <span className="text-[10px] font-mono text-slate-400 bg-slate-900/90 px-2 py-0.5 rounded border border-slate-800">
-                      {displayPrefix}/{activeModel.layer}/schema_{activeModel.name}.yml
+              <div className="bg-[#111928] border border-slate-800 rounded-xl flex-1 flex flex-col overflow-hidden min-h-[250px]">
+                <div className="px-4 py-2.5 bg-[#0f172a] border-b border-slate-800 flex justify-between items-center">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-400">
+                    TARGET: dbt Model ({activeModel ? `${activeModel.name}.sql` : '.sql'}) — {currentTarget.label}
+                  </span>
+                  {isSelfHealed && (
+                    <span className="bg-emerald-950 text-emerald-300 border border-emerald-700 px-2 py-0.5 rounded text-[10px] font-bold">
+                      ⚡ Self-Healed
                     </span>
                   )}
                 </div>
-                <textarea readOnly value={activeModel.yaml} className="w-full flex-1 p-4 bg-transparent font-mono text-xs text-emerald-100 outline-none" placeholder="dbt schema and tests will generate here..." spellCheck={false} />
+                <pre className="flex-1 bg-[#0b101b] text-emerald-200 p-4 font-mono text-xs leading-relaxed overflow-auto">
+                  {activeModel?.sql || '-- Click "▷ Run dbt Translation" to synthesize modular dbt SQL models.'}
+                </pre>
+              </div>
+
+              <div className="bg-[#111928] border border-slate-800 rounded-xl flex-1 flex flex-col overflow-hidden min-h-[220px]">
+                <div className="px-4 py-2.5 bg-[#0f172a] border-b border-slate-800 flex justify-between items-center">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-purple-400">
+                    TARGET: dbt Schema ({activeModel ? `schema_${activeModel.name}.yml` : '.yml'})
+                  </span>
+                </div>
+                <pre className="flex-1 bg-[#0b101b] text-slate-200 p-4 font-mono text-xs leading-relaxed overflow-auto">
+                  {activeModel?.yaml || '# PyYAML-verified dbt 1.12 schema tests will appear here.'}
+                </pre>
               </div>
             </div>
           </div>
         </main>
       )}
 
-      {/* Scaffolder Tab */}
       {activeTab === 'scaffolder' && (
-        <main className="flex-1 p-8 max-w-6xl mx-auto w-full">
-          <div className="bg-[#111928] p-6 rounded-2xl border border-slate-800 mb-6 flex justify-between items-center flex-wrap gap-4">
-            <div>
-              <h2 className="text-white font-bold mb-1 flex items-center gap-2"><span className="text-blue-400">📁</span> Enterprise dbt Scaffolder</h2>
-              <p className="text-xs text-slate-400">Synchronized repository blueprint (`dbt_project.yml`, `packages.yml`, layered models, and parity tests).</p>
-            </div>
-            <div className="flex items-center gap-3">
-              <label className="flex items-center gap-2 text-xs text-slate-300 bg-slate-950 px-3 py-1.5 rounded-xl border border-slate-800">
-                <span className="text-slate-400">Folder Path:</span>
+        <main className="flex-1 flex flex-col p-6 gap-5 max-w-6xl w-full mx-auto">
+          <div className="bg-[#111928] border border-slate-800 rounded-2xl p-6">
+            <h2 className="text-base font-bold text-white flex items-center gap-2">
+              <span>📁 Enterprise dbt Scaffolder</span>
+            </h2>
+            <p className="text-xs text-slate-400 mt-1">
+              Synchronized repository blueprint (`dbt_project.yml`, `packages.yml`, layered models, and parity tests).
+            </p>
+
+            <div className="flex flex-wrap items-center gap-3 mt-4">
+              <div className="flex items-center bg-[#0b101b] border border-slate-700 rounded-full px-4 py-2 text-xs">
+                <span className="text-slate-400 mr-2">Folder Path:</span>
                 <input
                   type="text"
-                  value={modelFolderPrefix}
-                  onChange={(e) => handleFolderPrefixChange(e.target.value)}
-                  placeholder="models"
-                  className="bg-transparent font-mono text-cyan-300 w-36 outline-none"
+                  value={folderPrefix}
+                  onChange={(e) => setFolderPrefix(e.target.value)}
+                  className="bg-transparent text-cyan-400 font-mono focus:outline-none w-44"
+                  placeholder="models/finance"
                 />
-              </label>
-              {hasGeneratedCode && (
-                <button
-                  onClick={handleDownloadZip}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2 rounded-xl text-xs font-bold shadow flex items-center gap-2"
-                >
-                  <span>📦 Download Complete dbt Project (.zip)</span>
-                </button>
-              )}
+              </div>
+
+              <button
+                onClick={handleDownloadZip}
+                className="bg-indigo-600 hover:bg-indigo-500 text-white px-5 py-2 rounded-full text-xs font-bold shadow"
+              >
+                📦 Download Complete dbt Project (.zip)
+              </button>
             </div>
           </div>
-          {hasGeneratedCode ? (
-            <div className="bg-[#111928] p-6 rounded-2xl border border-slate-800 font-mono text-xs leading-relaxed">
-              {scaffoldTree ? (
-                <pre className="text-slate-200 whitespace-pre-wrap">{scaffoldTree}</pre>
-              ) : (
-                <div className="py-12 text-center text-slate-400">Blueprint unavailable.</div>
-              )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 flex-1">
+            <div className="bg-[#111928] border border-slate-800 rounded-2xl p-6 overflow-auto">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-3">
+                Repository Directory Blueprint
+              </div>
+              <pre className="font-mono text-xs text-slate-200 leading-6">{asciiTree}</pre>
             </div>
-          ) : (
-            <div className="p-16 text-center text-slate-400 text-xs bg-[#111928] rounded-2xl border border-slate-800">
-              Run translation first to generate a synchronized dbt repository blueprint.
+
+            <div className="bg-[#111928] border border-slate-800 rounded-2xl p-6 flex flex-col overflow-hidden">
+              <div className="flex justify-between items-center gap-2 mb-3">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-400">File Inspector</span>
+                <select
+                  value={projectFiles[selectedBundleFile] ? selectedBundleFile : 'dbt_project.yml'}
+                  onChange={(e) => setSelectedBundleFile(e.target.value)}
+                  className="bg-[#0b101b] text-slate-200 border border-slate-700 rounded-lg px-3 py-1.5 text-xs font-mono"
+                >
+                  {Object.keys(projectFiles).map((path) => (
+                    <option key={path} value={path}>
+                      {path}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <pre className="flex-1 bg-[#0b101b] border border-slate-800 rounded-xl p-4 font-mono text-xs text-slate-200 overflow-auto">
+                {projectFiles[selectedBundleFile] || projectFiles['dbt_project.yml']}
+              </pre>
             </div>
-          )}
+          </div>
         </main>
       )}
 
-      {/* Dual Run Validation Tab */}
-      {activeTab === 'dualrun' && (
-        <main className="flex-1 p-8 max-w-6xl mx-auto w-full space-y-6">
+      {activeTab === 'validation' && (
+        <main className="flex-1 flex flex-col p-6 gap-5 max-w-6xl w-full mx-auto">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="bg-[#111928] border border-slate-800 rounded-2xl p-5 shadow-xl">
-              <div className="text-[11px] font-bold text-slate-400 uppercase mb-2">COMPILER & AUDIT STATUS</div>
-              <div className={`text-2xl font-black ${validationRun && isDriftDetected && !aiSelfHealing ? 'text-rose-400' : 'text-white'}`}>
-                {validationRun ? (isDriftDetected && !aiSelfHealing ? 'CRITICAL DRIFT' : 'DBT PARSE VERIFIED') : 'PENDING'}
+            <div className="bg-[#111928] border border-slate-800 rounded-2xl p-5">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                COMPILER &amp; AUDIT STATUS
               </div>
-              <div className="text-[10px] text-slate-400 mt-1">
+              <div
+                className={`text-2xl font-extrabold mt-2 ${
+                  !validationResult
+                    ? 'text-slate-300'
+                    : validationResult.hasDrift
+                    ? 'text-rose-500'
+                    : 'text-emerald-400'
+                }`}
+              >
+                {isValidating
+                  ? 'COMPILING...'
+                  : !validationResult
+                  ? 'READY TO AUDIT'
+                  : validationResult.hasDrift
+                  ? 'CRITICAL DRIFT'
+                  : 'DBT PARSE VERIFIED'}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">
                 Runtime Warehouse Execution: Via `dbt test` in CI/CD
               </div>
             </div>
-            <div className="bg-[#111928] border border-slate-800 rounded-2xl p-5 shadow-xl">
-              <div className="text-[11px] font-bold text-slate-400 uppercase mb-2">MODELS COMPILED</div>
-              <div className="text-2xl font-black text-white">
-                {validationRun ? `${generatedModels.length} / ${generatedModels.length}` : `0 / ${generatedModels.length}`}
+
+            <div className="bg-[#111928] border border-slate-800 rounded-2xl p-5">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">MODELS COMPILED</div>
+              <div className="text-2xl font-extrabold text-white mt-2">
+                {models.length} / {models.length}
               </div>
-              <div className="text-[10px] text-slate-400 mt-1">
-                Verified via `sqlglot` AST + `dbt parse`
-              </div>
+              <div className="text-[11px] text-slate-400 mt-1">Verified via `sqlglot` AST + `dbt parse`</div>
             </div>
-            <div className="bg-[#111928] border border-slate-800 rounded-2xl p-5 shadow-xl">
-              <div className="text-[11px] font-bold text-slate-400 uppercase mb-2">STATIC SEMANTIC READINESS</div>
-              <div className={`text-2xl font-black ${validationRun && isDriftDetected && !aiSelfHealing ? 'text-rose-400' : 'text-white'}`}>
-                {validationRun ? (aiSelfHealing ? '100.00%' : analysisResult?.parityScore) : '0.00%'}
+
+            <div className="bg-[#111928] border border-slate-800 rounded-2xl p-5">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                STATIC SEMANTIC READINESS
               </div>
-              <div className="text-[10px] text-slate-400 mt-1">
-                Static Dialect & Schema Gate
+              <div className="flex items-center gap-2 mt-2">
+                <span
+                  className={`text-2xl font-extrabold ${
+                    !validationResult
+                      ? 'text-slate-300'
+                      : validationResult.hasDrift
+                      ? 'text-rose-500'
+                      : 'text-emerald-400'
+                  }`}
+                >
+                  {validationResult ? validationResult.parityScore : '—'}
+                </span>
+                {isSelfHealed && !validationResult?.hasDrift && (
+                  <span className="bg-emerald-950 text-emerald-300 border border-emerald-700 px-2.5 py-0.5 rounded-full text-xs font-bold">
+                    ⚡ Self-Healed
+                  </span>
+                )}
               </div>
+              <div className="text-[11px] text-slate-400 mt-1">Static Dialect &amp; Schema Gate</div>
             </div>
           </div>
 
-          <div className="bg-[#111928] border border-slate-800 rounded-2xl shadow-xl">
-            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2"><span className="text-indigo-400">⚖️</span> Deterministic Compiler & Drift Analysis</h3>
-              <div className="flex items-center space-x-3">
-                <span className="text-[11px] font-bold uppercase text-slate-400">AI Self-Healing Engine</span>
-                <button onClick={() => { if (!aiSelfHealing) triggerSelfHealingRemediation(); }} disabled={!isDriftDetected || isRemediating || aiSelfHealing} className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors ${aiSelfHealing ? 'bg-emerald-600' : 'bg-slate-800'}`}>
-                  <div className={`bg-white w-4 h-4 rounded-full transform transition-transform ${aiSelfHealing ? 'translate-x-5' : 'translate-x-0'}`} />
+          <div className="bg-[#111928] border border-slate-800 rounded-2xl p-6">
+            <div className="flex flex-wrap justify-between items-center gap-3 pb-4 border-b border-slate-800">
+              <div className="text-xs font-extrabold uppercase tracking-wider text-white">
+                ⚖️ DETERMINISTIC COMPILER &amp; DRIFT ANALYSIS
+              </div>
+              <div className="flex items-center gap-4">
+                <button
+                  onClick={() => runValidationCheck()}
+                  disabled={isValidating || !models.length}
+                  className="bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-cyan-300 border border-cyan-800/60 px-4 py-1.5 rounded-lg text-xs font-bold"
+                >
+                  {isValidating ? 'Running dbt parse...' : 'Run Deterministic Compiler & Audit'}
                 </button>
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <span className="font-bold text-[11px] text-slate-400">AI SELF-HEALING ENGINE</span>
+                  <input
+                    type="checkbox"
+                    checked={autoHealEnabled}
+                    onChange={(e) => setAutoHealEnabled(e.target.checked)}
+                    className="accent-indigo-500 w-4 h-4"
+                  />
+                </label>
               </div>
             </div>
 
-            {hasGeneratedCode && validationRun && analysisResult ? (
-              <div className="grid grid-cols-4 px-6 py-4 items-center text-xs text-slate-300 gap-2">
-                <div className="font-mono text-cyan-300">
-                  {generatedModels.map((m) => `${m.name}.sql`).join(', ')}
+            {models.length === 0 ? (
+              <div className="py-6 text-xs text-slate-400">
+                No dbt models generated yet. Go to <strong>1. Code Conversion</strong> and click{' '}
+                <strong>▷ Run dbt Translation</strong> first.
+              </div>
+            ) : (
+              <div className="pt-4 flex flex-wrap justify-between items-center gap-4">
+                <div className="font-mono text-xs text-cyan-400 leading-relaxed">
+                  {models.map((m) => `${m.name}.sql`).join(',\n')}
                 </div>
-                <div>
-                  <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${!isDriftDetected || aiSelfHealing ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border-rose-500/20'}`}>
-                    {!isDriftDetected || aiSelfHealing ? 'Compiler & Audit Passed' : analysisResult.driftType}
+
+                <div className="flex items-center gap-4">
+                  <span
+                    className={`px-3 py-1 rounded-full text-[11px] font-mono font-bold border ${
+                      validationResult?.hasDrift
+                        ? 'bg-rose-950/60 text-rose-300 border-rose-800'
+                        : validationResult
+                        ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800'
+                        : 'bg-slate-800 text-slate-300 border-slate-700'
+                    }`}
+                  >
+                    {validationResult?.hasDrift
+                      ? validationResult.driftType
+                      : validationResult
+                      ? 'DBT_PARSE_VERIFIED'
+                      : 'PENDING_VALIDATION'}
                   </span>
-                </div>
-                <div className={`font-mono font-bold ${!isDriftDetected || aiSelfHealing ? 'text-emerald-400' : 'text-rose-400'}`}>
-                  {!isDriftDetected || aiSelfHealing ? '100.00%' : analysisResult.parityScore}
-                </div>
-                <div className="flex flex-col gap-1.5 items-start">
-                  {!isDriftDetected ? (
-                    <span className="text-slate-400">Zero divergence confirmed</span>
-                  ) : aiSelfHealing ? (
-                    <>
-                      <span className="text-emerald-300">{analysisResult.healAction}</span>
-                      <button onClick={() => setActiveTab('transpiler')} className="bg-emerald-600/20 text-emerald-300 px-2.5 py-1 rounded text-[11px] font-semibold">Inspect Patched Code ➔</button>
-                    </>
-                  ) : (
-                    <button onClick={triggerSelfHealingRemediation} disabled={isRemediating} className="bg-indigo-600 text-white px-3 py-1 rounded text-[11px] font-medium">
-                      {isRemediating ? 'Refactoring & Re-Compiling...' : '⚡ Self-Heal Code'}
+
+                  <span
+                    className={`text-xs font-mono font-bold ${
+                      validationResult?.hasDrift ? 'text-rose-400' : 'text-emerald-400'
+                    }`}
+                  >
+                    {validationResult?.parityScore || ''}
+                  </span>
+
+                  {validationResult?.hasDrift && (
+                    <button
+                      onClick={() => handleSelfHeal()}
+                      disabled={isHealing}
+                      className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-xs font-bold shadow"
+                    >
+                      {isHealing ? 'Refactoring & Re-Compiling...' : '⚡ Self-Heal Code'}
                     </button>
                   )}
                 </div>
               </div>
-            ) : (
-              <div className="py-16 text-center text-xs text-slate-400">
-                {isAnalyzing ? <span className="text-cyan-400 animate-pulse">Running sqlglot + dbt parse compiler gate...</span>
-                  : hasGeneratedCode ? <button onClick={handleAnalyzeArchitecture} className="bg-indigo-600 text-white px-5 py-2 rounded-xl">Run Deterministic Compiler & Audit</button>
-                  : "Run translation first."}
-              </div>
             )}
           </div>
 
-          {parityTestSql && (
-            <div className="bg-[#111928] border border-slate-800 rounded-2xl shadow-xl overflow-hidden">
-              <div className="px-6 py-3 border-b border-slate-800 flex justify-between items-center">
-                <span className="text-[11px] font-bold uppercase text-cyan-400">Generated Executable dbt Parity Test (`tests/assert_parity_{activeModel.name}.sql`)</span>
-                <span className="text-[10px] text-slate-400">Executes deterministically via `dbt test`</span>
-              </div>
-              <pre className="p-4 font-mono text-xs text-slate-300 bg-slate-950/60 overflow-x-auto">{parityTestSql}</pre>
+          <div className="bg-[#111928] border border-slate-800 rounded-2xl p-6">
+            <div className="flex justify-between items-center mb-3">
+              <span className="text-xs font-bold uppercase tracking-wider text-cyan-400">
+                GENERATED EXECUTABLE DBT PARITY TEST (`{parityFileName.toUpperCase()}`)
+              </span>
+              <span className="text-[11px] text-slate-400">Executes deterministically via `dbt test`</span>
             </div>
-          )}
+            <pre className="bg-[#0b101b] border border-slate-800 rounded-xl p-4 font-mono text-xs text-slate-200 overflow-x-auto">
+              {parityTestSql || '-- Parity test SQL will appear here after dbt translation.'}
+            </pre>
+          </div>
 
-          <div className="bg-[#111928] border border-slate-800 rounded-2xl shadow-xl overflow-hidden">
-            <div className="px-6 py-3 border-b border-slate-800"><span className="text-[11px] font-bold uppercase text-slate-400">Deterministic Gate & Remediation Terminal</span></div>
-            <div className="p-5 font-mono text-xs text-slate-400 bg-slate-950/60 min-h-[100px] leading-relaxed">
-              {validationRun && analysisResult ? (
-                isDriftDetected ? (
-                  aiSelfHealing ? (
-                    <div className="space-y-1 text-emerald-300">
-                      <p className="text-cyan-400">[gate] {analysisResult.terminalDriftLog}</p>
-                      <p className="text-indigo-400">[agent] {analysisResult.terminalHealLog}</p>
-                      <div className="flex items-center justify-between mt-2 pt-2 border-t border-emerald-900/30 gap-2 flex-wrap">
-                        <p className="text-emerald-400 font-semibold">[success] Patched models re-verified via dbt parse & ready for Pull Request.</p>
-                        <div className="flex gap-2">
-                          <button onClick={handleDownloadZip} className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3.5 py-1.5 rounded text-xs font-bold border border-slate-700">
-                            📦 Export .zip
-                          </button>
-                          <button onClick={handleDeployToGit} disabled={isDeploying} className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-1.5 rounded text-xs font-bold shadow">
-                            {isDeploying ? 'Deploying...' : gitUsePr ? '🔀 Open GitHub Pull Request' : '☁️ Push to GitHub'}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="space-y-1 text-slate-300">
-                      <p className="text-rose-400">[warn] {analysisResult.terminalDriftLog}</p>
-                      <p className="text-slate-400">[info] Click '⚡ Self-Heal Code' to resolve the issue and review diff.</p>
-                    </div>
-                  )
-                ) : (
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <p className="text-emerald-400 font-semibold">[success] sqlglot AST + dbt parse passed cleanly. Ready for Pull Request & `dbt test`.</p>
-                      <div className="flex gap-2">
-                        <button onClick={handleDownloadZip} className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3.5 py-1.5 rounded text-xs font-bold border border-slate-700">
-                          📦 Export .zip
-                        </button>
-                        <button onClick={handleDeployToGit} disabled={isDeploying} className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-1.5 rounded text-xs font-bold shadow">
-                          {isDeploying ? 'Deploying...' : gitUsePr ? '🔀 Open GitHub Pull Request' : '☁️ Push to GitHub'}
-                        </button>
-                      </div>
-                    </div>
+          <div className="bg-[#111928] border border-slate-800 rounded-2xl p-6">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3">
+              DETERMINISTIC GATE &amp; REMEDIATION TERMINAL
+            </div>
+            <div className="bg-[#0b101b] border border-slate-800 rounded-xl p-4 font-mono text-xs space-y-1.5">
+              {terminalLogs.length === 0 ? (
+                <div className="text-slate-500">
+                  Click &quot;Run Deterministic Compiler &amp; Audit&quot; to validate models with sqlglot AST + dbt parse.
+                </div>
+              ) : (
+                terminalLogs.map((line, i) => (
+                  <div
+                    key={i}
+                    className={
+                      line.startsWith('[warn]') || line.startsWith('[error]')
+                        ? 'text-rose-400'
+                        : line.startsWith('[pass]')
+                        ? 'text-emerald-400'
+                        : 'text-cyan-300'
+                    }
+                  >
+                    {line}
                   </div>
-                )
-              ) : <p>{isAnalyzing ? "Running deterministic compiler checks..." : "Waiting for validation run..."}</p>}
+                ))
+              )}
             </div>
           </div>
         </main>
       )}
 
-      {/* DAG Interactive Approval Modal */}
-      {showDagModal && (
-        <div className="fixed inset-0 bg-slate-950/80 flex items-center justify-center p-4 z-50">
-          <div className="bg-[#111928] p-6 rounded-2xl border border-slate-800 max-w-4xl w-full flex flex-col gap-4">
-            <div className="flex justify-between items-center border-b border-slate-800 pb-3">
-              <h3 className="font-bold text-white text-sm">Deterministic AST Lineage Explorer (`sqlglot`)</h3>
-              {isDagLoading ? (
-                <span className="text-cyan-400 text-xs animate-pulse">Parsing Oracle AST...</span>
-              ) : (
-                <span className={`text-xs font-bold px-2.5 py-1 rounded border ${dagData?.hasLoop ? 'bg-rose-500/10 text-rose-400 border-rose-500/20' : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'}`}>
-                  {dagData?.hasLoop ? 'Circular Dependency Detected' : 'AST DAG Verified Clean'}
-                </span>
+      {showOrchestratorModal && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-[#111928] border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-4">
+            <div className="flex justify-between items-center">
+              <h3 className="text-sm font-bold text-white">⚙️ Server Orchestrator Configuration</h3>
+              <button onClick={() => setShowOrchestratorModal(false)} className="text-slate-400 hover:text-white">
+                ✕
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Backend Orchestrator URL</label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={tempBackendUrl}
+                  onChange={(e) => setTempBackendUrl(e.target.value)}
+                  placeholder="https://your-codespace-8000.app.github.dev"
+                  className="flex-1 bg-[#0b101b] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono"
+                />
+                <button
+                  onClick={handleTestBackendHealth}
+                  className="bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 px-3 py-2 rounded-lg text-xs font-semibold"
+                >
+                  Test
+                </button>
+              </div>
+              {healthStatus && (
+                <p className={`text-[11px] mt-1.5 ${healthStatus.ok ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {healthStatus.text}
+                </p>
               )}
             </div>
 
-            <div className="bg-slate-950 border border-slate-700 rounded-xl p-4 font-mono text-xs text-cyan-300 overflow-x-auto min-h-[200px]">
-              {isDagLoading ? (
-                <div className="text-slate-500">Building deterministic dependency graph...</div>
-              ) : (
-                <pre>{dagData?.asciiDag || 'No visual DAG generated.'}</pre>
-              )}
-            </div>
-
-            {!isDagLoading && dagData?.hasLoop && (
-              <div className="bg-rose-950/30 border border-rose-900/50 p-4 rounded-xl mt-2">
-                <p className="text-rose-400 text-xs font-bold mb-2">⚠️ Architecture Risk: {dagData.errorMessage}</p>
-                {dagData.suggestedCodeFix && (
-                  <div className="bg-slate-950 p-3 rounded border border-rose-900/50 font-mono text-[10px] text-slate-300 overflow-x-auto mb-3 max-h-48">
-                    <pre>{dagData.suggestedCodeFix}</pre>
-                  </div>
-                )}
-                <div className="flex justify-end gap-2">
-                  <button onClick={() => setShowDagModal(false)} className="text-slate-400 hover:text-white text-xs px-4 py-2">Reject & Edit Manually</button>
-                  {dagData.suggestedCodeFix && (
-                    <button onClick={applyDagFix} className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded text-xs font-bold shadow">
-                      Approve & Apply Architectural Fix
-                    </button>
-                  )}
+            <label className="flex items-start gap-2.5 bg-[#0b101b] border border-slate-800 p-3 rounded-xl cursor-pointer">
+              <input
+                type="checkbox"
+                checked={tempSimulateDrift}
+                onChange={(e) => setTempSimulateDrift(e.target.checked)}
+                className="mt-0.5 accent-indigo-500"
+              />
+              <div className="text-xs">
+                <div className="font-semibold text-slate-200">Simulate Dialect Drift on Pass 1 (Demo Mode)</div>
+                <div className="text-slate-400 text-[11px] mt-0.5">
+                  Leaves one nullable numeric expression unguarded on Pass 1 so Tab 3 demonstrates live Self-Healing.
                 </div>
               </div>
-            )}
+            </label>
 
-            {!isDagLoading && !dagData?.hasLoop && (
-              <div className="flex justify-end pt-2">
-                <button onClick={() => setShowDagModal(false)} className="bg-indigo-600 text-white px-6 py-2 rounded text-xs font-bold">Continue to Translation</button>
-              </div>
-            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setShowOrchestratorModal(false)}
+                className="px-4 py-2 rounded-lg text-xs text-slate-300 hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSaveOrchestrator}
+                className="bg-indigo-600 hover:bg-indigo-500 text-white px-5 py-2 rounded-lg text-xs font-bold"
+              >
+                Save
+              </button>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Server Orchestrator & Demo Config Modal */}
-      {showConfigModal && (
-        <div className="fixed inset-0 bg-slate-950/80 flex items-center justify-center p-4 z-50">
-          <div className="bg-[#111928] p-6 rounded-2xl border border-slate-800 max-w-md w-full flex flex-col gap-4 text-xs">
-            <h3 className="font-bold text-white text-sm">Server Orchestrator & Demo Controls</h3>
-            <div className="bg-emerald-950/40 border border-emerald-700/50 p-2.5 rounded text-emerald-300 text-[11px]">
-              ✓ Zero Browser API Keys: LLM inference and prompt templates (`backend/prompts/*.md`) are governed server-side.
+      {showGithubModal && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-[#111928] border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-3.5">
+            <div className="flex justify-between items-center">
+              <h3 className="text-sm font-bold text-white">🐙 Open Automated GitHub Pull Request</h3>
+              <button onClick={() => setShowGithubModal(false)} className="text-slate-400 hover:text-white">
+                ✕
+              </button>
             </div>
-            <label className="flex flex-col gap-1 text-slate-300">
-              <span>Backend Orchestrator URL (`FastAPI + sqlglot + dbt parse`):</span>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">GitHub Personal Access Token (repo scope)</label>
+              <input
+                type="password"
+                value={ghToken}
+                onChange={(e) => setGhToken(e.target.value)}
+                placeholder="ghp_xxxxxxxxxxxxxxxxxxxx"
+                className="w-full bg-[#0b101b] border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Repository (owner/repo)</label>
+                <input
+                  type="text"
+                  value={ghRepo}
+                  onChange={(e) => setGhRepo(e.target.value)}
+                  placeholder="sudhirgupta01/dbt-warehouse"
+                  className="w-full bg-[#0b101b] border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Base Branch</label>
+                <input
+                  type="text"
+                  value={ghBaseBranch}
+                  onChange={(e) => setGhBaseBranch(e.target.value)}
+                  className="w-full bg-[#0b101b] border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">PR Title</label>
               <input
                 type="text"
-                value={backendUrl}
-                onChange={(e) => setBackendUrl(e.target.value)}
-                placeholder="https://...-8000.app.github.dev"
-                className="bg-slate-950 p-2.5 text-cyan-300 font-mono border border-slate-700 rounded outline-none"
+                value={ghPrTitle}
+                onChange={(e) => setGhPrTitle(e.target.value)}
+                className="w-full bg-[#0b101b] border border-slate-700 rounded-lg px-3 py-2 text-xs"
               />
-            </label>
-            <label className="flex items-center gap-2 text-amber-300 cursor-pointer bg-amber-950/30 p-2.5 rounded border border-amber-800/40">
-              <input
-                type="checkbox"
-                checked={simulateDrift}
-                onChange={(e) => setSimulateDrift(e.target.checked)}
-                className="accent-amber-500"
-              />
-              <span>Simulate Dialect Drift on Pass 1 (guaranteed Self-Heal demo mode)</span>
-            </label>
-            <div className="flex justify-between items-center pt-2 border-t border-slate-800">
-              <button onClick={purgeAllSecrets} className="text-rose-400 hover:text-rose-300 font-semibold">
-                Purge Stored Secrets
-              </button>
-              <div className="flex gap-2">
-                <button onClick={() => setShowConfigModal(false)} className="text-slate-400 px-3 py-1.5">Cancel</button>
-                <button onClick={saveConfig} className="bg-indigo-600 text-white px-4 py-1.5 rounded font-semibold">Save</button>
-              </div>
             </div>
-          </div>
-        </div>
-      )}
 
-      {/* GitHub Integration Modal */}
-      {showGitModal && (
-        <div className="fixed inset-0 bg-slate-950/80 flex items-center justify-center p-4 z-50">
-          <div className="bg-[#111928] p-6 rounded-2xl border border-slate-800 max-w-md w-full flex flex-col gap-4 text-xs">
-            <h3 className="font-bold text-white text-sm">GitHub CI/CD Integration</h3>
-            <label className="flex flex-col gap-1 text-slate-300">Owner: <input type="text" value={gitOwner} onChange={(e) => setGitOwner(e.target.value)} placeholder="e.g., octocat" className="bg-slate-950 p-2 border border-slate-700 rounded" /></label>
-            <label className="flex flex-col gap-1 text-slate-300">Repo: <input type="text" value={gitRepo} onChange={(e) => setGitRepo(e.target.value)} placeholder="e.g., enterprise-dbt-models" className="bg-slate-950 p-2 border border-slate-700 rounded" /></label>
-            <label className="flex flex-col gap-1 text-slate-300">Personal Access Token: <input type="password" value={gitToken} onChange={(e) => setGitToken(e.target.value)} placeholder="ghp_..." className="bg-slate-950 p-2 border border-slate-700 rounded" /></label>
-            <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-1">
-              <input
-                type="checkbox"
-                checked={gitUsePr}
-                onChange={(e) => setGitUsePr(e.target.checked)}
-                className="accent-emerald-500"
-              />
-              <span>Create feature branch & open Pull Request (recommended over direct `main` push)</span>
-            </label>
-            <div className="flex justify-end gap-2 mt-2">
-              <button onClick={() => setShowGitModal(false)} className="text-slate-400 px-3 py-1.5">Cancel</button>
-              <button onClick={saveGitConfig} className="bg-emerald-600 text-white px-4 py-1.5 rounded font-semibold">Connect</button>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setShowGithubModal(false)}
+                className="px-4 py-2 rounded-lg text-xs text-slate-300 hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleCreateGithubPr}
+                disabled={isCreatingPr}
+                className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white px-5 py-2 rounded-lg text-xs font-bold"
+              >
+                {isCreatingPr ? 'Creating Branch & PR...' : 'Commit Bundle & Open PR'}
+              </button>
             </div>
           </div>
         </div>
