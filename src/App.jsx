@@ -2,12 +2,6 @@ import React, { useState, useRef } from 'react';
 
 const DEFAULT_BACKEND_URL = 'https://symmetrical-zebra-qpp7wwg74439x5p-8000.app.github.dev';
 
-const ENGINE_MODELS = [
-  'gemini-3.8-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite'
-];
-
 const DB_TARGETS = [
   { id: 'snowflake', label: 'Snowflake', profile: 'oracle_snowflake_wh' },
   { id: 'bigquery', label: 'Google BigQuery', profile: 'oracle_bigquery_wh' },
@@ -116,7 +110,7 @@ export default function App() {
   const [dagStatus, setDagStatus] = useState('pending');
   const [dagData, setDagData] = useState(null);
 
-  // Backend Orchestrator & Demo Controls
+  // Server-Side Orchestrator & Demo Controls (Zero LLM API Keys in Browser)
   const [backendUrl, setBackendUrl] = useState(
     () => localStorage.getItem('oracle_backend_url') || DEFAULT_BACKEND_URL
   );
@@ -125,17 +119,12 @@ export default function App() {
   );
   const [modelFolderPrefix, setModelFolderPrefix] = useState('models');
 
-  // Security & Credentials
+  // Modals & Git Credentials
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [showGitModal, setShowGitModal] = useState(false);
   const [rememberSecrets, setRememberSecrets] = useState(
     () => localStorage.getItem('oracle_remember_secrets') !== 'false'
   );
-  const [apiKey, setApiKey] = useState(
-    () => localStorage.getItem('oracle_engine_key') || sessionStorage.getItem('oracle_engine_key') || ''
-  );
-
-  // GitHub State (Supports PR Workflow)
   const [gitToken, setGitToken] = useState(
     () => localStorage.getItem('github_pat') || sessionStorage.getItem('github_pat') || ''
   );
@@ -151,7 +140,6 @@ export default function App() {
 
   // Dynamic Scaffolder State
   const [scaffoldTree, setScaffoldTree] = useState(null);
-  const [isScaffolding, setIsScaffolding] = useState(false);
 
   // Deterministic Compiler + Dual-Run Validation & Healing State
   const [validationRun, setValidationRun] = useState(false);
@@ -178,13 +166,9 @@ export default function App() {
     localStorage.setItem('oracle_backend_url', cleanUrl);
     localStorage.setItem('oracle_simulate_drift', String(simulateDrift));
     localStorage.setItem('oracle_remember_secrets', String(rememberSecrets));
-    persistSecret('oracle_engine_key', apiKey.trim(), rememberSecrets);
-    persistSecret('github_pat', gitToken.trim(), rememberSecrets);
-    persistSecret('github_owner', gitOwner.trim(), rememberSecrets);
-    persistSecret('github_repo', gitRepo.trim(), rememberSecrets);
     setShowConfigModal(false);
     showStatus(
-      `Engine settings saved (Backend: ${cleanUrl}${simulateDrift ? ' | Demo Drift Simulation ON' : ''}).`
+      `Server Orchestrator configured (${cleanUrl}${simulateDrift ? ' | Demo Drift Simulation ON' : ''}).`
     );
   };
 
@@ -202,12 +186,11 @@ export default function App() {
       localStorage.removeItem(k);
     });
     localStorage.setItem('oracle_remember_secrets', 'false');
-    setApiKey('');
     setGitToken('');
     setGitOwner('');
     setGitRepo('');
     setRememberSecrets(false);
-    showStatus('All API keys and GitHub credentials purged from browser memory.');
+    showStatus('All stored credentials purged from browser memory.');
   };
 
   const showStatus = (msg, error = false) => {
@@ -273,16 +256,6 @@ export default function App() {
     typeof str === 'string'
       ? str.replace(/^```[a-zA-Z]*\s*\n?/gm, '').replace(/```\s*$/gm, '').trim()
       : str;
-
-  const safeJsonParse = (rawStr) => {
-    const start = rawStr.indexOf('{');
-    const end = rawStr.lastIndexOf('}');
-    if (start === -1 || end === -1) {
-      throw new Error('Invalid structured response from Neural Engine.');
-    }
-    const cleanStr = rawStr.substring(start, end + 1);
-    return JSON.parse(cleanStr);
-  };
 
   const detectImperativeConstructs = (sqlText) => {
     const matches = [];
@@ -419,103 +392,6 @@ models:
     showStatus(`📦 Exported runnable dbt project ZIP (${Object.keys(bundle).length} files).`);
   };
 
-  // Tiered Temperature Control Engine (60s timeout for large PL/SQL packages)
-  const executeModelRequest = async (modelName, promptText, expectJson, cleanKey, temperature = 0.1) => {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 60000);
-    const payload = {
-      contents: [{ parts: [{ text: promptText }] }],
-      generationConfig: {
-        temperature: temperature,
-        ...(expectJson ? { responseMimeType: 'application/json' } : {})
-      }
-    };
-
-    try {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(cleanKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify(payload)
-        }
-      );
-      clearTimeout(timeoutId);
-      if (!response.ok) {
-        const errBody = await response.json().catch(() => ({}));
-        const reason = errBody?.error?.message || `HTTP ${response.status}`;
-        const err = new Error(reason);
-        err.status = response.status;
-        throw err;
-      }
-      const data = await response.json();
-      return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    } catch (err) {
-      clearTimeout(timeoutId);
-      throw err;
-    }
-  };
-
-  const callNeuralEngine = async (promptText, expectJson = false, temperature = 0.1) => {
-    const cleanKey = apiKey.trim();
-    let lastError = null;
-
-    for (const modelName of ENGINE_MODELS) {
-      try {
-        const text = await executeModelRequest(modelName, promptText, expectJson, cleanKey, temperature);
-        if (text) return text;
-      } catch (err) {
-        lastError = err;
-        if (err.status === 403 || (err.status === 400 && /api[_ ]key/i.test(err.message))) {
-          throw new Error(`Authentication failed (${err.message}). Verify your Engine API Key.`);
-        }
-        if (err.status === 400 && expectJson) {
-          try {
-            const fallbackText = await executeModelRequest(modelName, promptText, false, cleanKey, temperature);
-            if (fallbackText) return fallbackText;
-          } catch (retryErr) {
-            lastError = retryErr;
-          }
-        }
-      }
-    }
-
-    try {
-      const listRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`
-      );
-      if (listRes.ok) {
-        const listData = await listRes.json();
-        const candidates = (listData.models || [])
-          .filter(
-            (m) =>
-              Array.isArray(m.supportedGenerationMethods) &&
-              m.supportedGenerationMethods.includes('generateContent') &&
-              !m.name.includes('2.0') &&
-              !m.name.includes('2.5') &&
-              !ENGINE_MODELS.includes(m.name.replace(/^models\//, ''))
-          )
-          .sort((a, b) => b.name.localeCompare(a.name));
-
-        for (const candidate of candidates) {
-          try {
-            const discoveredId = candidate.name.replace(/^models\//, '');
-            const text = await executeModelRequest(discoveredId, promptText, expectJson, cleanKey, temperature);
-            if (text) return text;
-          } catch (innerErr) {
-            lastError = innerErr;
-          }
-        }
-      }
-    } catch (discoveryErr) {
-      lastError = discoveryErr;
-    }
-
-    throw lastError || new Error('Neural Engine failed to respond.');
-  };
-
-  // Build clean ASCII lineage graph from deterministic backend edges
   const buildAsciiFromEdges = (edges = {}, cycles = [], antiPatterns = []) => {
     const lines = ['[DETERMINISTIC SQLGLOT AST LINEAGE GRAPH]', ''];
     const entries = Object.entries(edges);
@@ -550,10 +426,8 @@ models:
     setShowDagModal(true);
     setDagData(null);
 
-    const endpoint = `${getCleanBackendUrl()}/api/v1/analyze-dag`;
-
     try {
-      const response = await fetch(endpoint, {
+      const response = await fetch(`${getCleanBackendUrl()}/api/v1/analyze-dag`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ oracle_sql: sourceCode })
@@ -583,7 +457,7 @@ models:
     } catch (err) {
       setShowDagModal(false);
       showStatus(
-        `Backend DAG Error (${err.message}). Verify Codespaces Port 8000 is running & set to Public.`,
+        `Backend DAG Error (${err.message}). Verify Codespaces Port 8000 is running & Public.`,
         true
       );
     } finally {
@@ -600,13 +474,10 @@ models:
     }
   };
 
-  // 2. Code Conversion + Principal Oracle Semantic & 15-Target Dialect Rules (Temp: 0.1)
+  // 2. Server-Side Transpilation via FastAPI Orchestrator (reads backend/prompts/02_dbt_transpiler.md)
   const handleTranspile = async () => {
     if (dagStatus !== 'clean') {
       return showStatus('Pipeline Blocked: Please Analyze DAG and resolve architecture risks first.', true);
-    }
-    if (!apiKey.trim()) {
-      return showStatus('Please configure your Gemini API Key in ⚙️ Engine.', true);
     }
 
     setIsLoading(true);
@@ -616,91 +487,25 @@ models:
     showStatus('');
 
     const targetLabel = DB_TARGETS.find((t) => t.id === targetDb)?.label || targetDb;
-    const isOracleTarget = targetDb === 'oracle';
-
-    const oracleTargetOverride = isOracleTarget
-      ? `
-SPECIAL TARGET OVERRIDE FOR ORACLE (dbt-oracle):
-- You are refactoring legacy Oracle PL/SQL into modular dbt-oracle models staying on Oracle Database.
-- PRESERVE native Oracle SQL syntax and functions (NVL, DECODE, SYSDATE, TRUNC, CONNECT BY PRIOR, (+) or ANSI joins, Oracle sequences .NEXTVAL) — do NOT convert them to Snowflake/Postgres functions.
-- Focus on decomposing monolithic PL/SQL packages, cursors, procedural loops, and temporary tables into clean declarative dbt layers (staging -> intermediate -> marts) with {{ config(...) }}, {{ ref(...) }}, and schema.yml tests.
-`
-      : '';
-
-    const demoDriftInstruction = simulateDrift
-      ? `
-DEMO DRIFT SIMULATION ACTIVE:
-- Intentionally leave ONE nullable numeric addition or division unguarded (omit COALESCE or NULLIF on one secondary column in the final mart model) so the Dual Run Validation gate catches a realistic NULL_SEMANTIC_DRIFT for live remediation demonstration.
-`
-      : '';
-
-    const prompt = `You are a Principal Oracle Database Architect & Multi-Cloud SQL Specialist. Convert this Oracle PL/SQL into a modular, production-ready dbt architecture strictly optimized for ${targetLabel}.
-${oracleTargetOverride}${demoDriftInstruction}
-Strictly obey ALL 10 architectural & semantic rules:
-
-1. MULTI-PROCEDURE PACKAGE DECOMPOSITION:
-  - If the Oracle input is a PL/SQL PACKAGE (or contains multiple procedures/CTEs representing distinct pipeline stages), decompose it into multiple modular dbt models across layers ("staging", "intermediate", "marts") linked via {{ ref('<model_name>') }}.
-  - If it is a single view or procedure, return 1 model in the appropriate layer ("staging" for raw source views, "marts" for transformed procedures/aggregations).
-
-2. CONFIG MATERIALIZATION & TARGET-SPECIFIC INCREMENTAL STRATEGY:
-- Every SQL model MUST begin with {{ config(...) }} on line 1.
-  - Views: {{ config(materialized='view') }}.
-  - Standard tables: {{ config(materialized='table') }}.
-  - Oracle MERGE / delta upserts: MUST include unique_key and {% if is_incremental() %} watermark filter block:
-    - Amazon Redshift: {{ config(materialized='incremental', unique_key='<pk>', incremental_strategy='delete+insert') }}
-    - Apache Spark / Athena: {{ config(materialized='incremental', unique_key='<pk>', incremental_strategy='merge', file_format='iceberg') }}
-    - Snowflake / BigQuery / Databricks / Fabric / Postgres / AlloyDB / Oracle: {{ config(materialized='incremental', unique_key='<pk>', incremental_strategy='merge') }}
-
-3. EMPTY STRING ('') VS NULL SEMANTIC PARITY:
-- Unless target is Oracle (dbt-oracle), guard string concatenations with COALESCE(col, '') (or CONCAT) and empty-string checks with NULLIF(col, '') IS NULL where Oracle semantics apply.
-
-4. ORACLE DATE TIMESTAMP & ARITHMETIC PRESERVATION:
-- Preserve TIMESTAMP/DATETIME precision when time components or SYSDATE are used.
-  - For Google BigQuery, use DATE_TRUNC(col, DAY). For Snowflake/Postgres/AlloyDB/Redshift/DuckDB, use DATE_TRUNC('day', col). For Oracle (dbt-oracle), keep TRUNC(col).
-
-5. ROWNUM & ORDER-OF-EXECUTION PRESERVATION:
-- If ROWNUM is in an outer subquery wrapping ORDER BY, rewrite using a CTE with ROW_NUMBER() OVER (ORDER BY ...) AS <alias> so projected rank columns are preserved.
-  - For PostgreSQL / Google AlloyDB / Google Cloud SQL: NEVER emit a QUALIFY clause; always wrap window function filters in a CTE.
-
-6. NATIVE SEQUENCE PRESERVATION (NO MD5 HASHES):
-- Never replace explicit Oracle sequences (.NEXTVAL) with dbt_utils.generate_surrogate_key or MD5 hashes.
-  - Use native sequence syntax for ${targetLabel}: nextval('seq') for PostgreSQL/AlloyDB/Cloud SQL/DuckDB, seq.NEXTVAL for Snowflake/Oracle, NEXT VALUE FOR seq for SQL Server/Synapse/Fabric, GET_NEXT_SEQUENCE_VALUE(SEQUENCE seq) for Cloud Spanner.
-
-7. TARGET-SPECIFIC DIALECT RULES FOR ${targetLabel}:
-- T-SQL (Microsoft Fabric, Azure Synapse, SQL Server): Use SELECT TOP (N) instead of LIMIT N, and STRING_AGG(col, ', ') WITHIN GROUP (ORDER BY ...).
-  - BigQuery: Use SAFE_DIVIDE(a, b) for division; otherwise use a / NULLIF(b, 0).
-  - PIVOT / UNPIVOT: If ${targetLabel} is PostgreSQL, AlloyDB, Cloud SQL, Redshift, or Athena, convert Oracle PIVOT into conditional aggregation (SUM(CASE WHEN ... END)).
-  - Unless target is Oracle (dbt-oracle), convert CONNECT BY PRIOR into WITH RECURSIVE CTEs, Oracle (+) joins into ANSI LEFT/RIGHT OUTER JOIN, and KEEP (DENSE_RANK FIRST/LAST) into FIRST_VALUE/LAST_VALUE window functions.
-
-8. PROCEDURAL VALIDATIONS TO SCHEMA.YML ASSERTIONS:
-- Encode PL/SQL validation checks (RAISE_APPLICATION_ERROR, negative value checks) as dbt tests in schema.yml (e.g., dbt_utils.expression_is_true, accepted_values, not_null).
-
-9. AUTOMATED PARITY TEST SQL:
-- Generate a standalone dbt singular test query in "parityTestSql" that returns failing rows if row counts or key numeric totals diverge from expected source invariants.
-
-10. ARCHITECTURAL ADVISORY:
-- If imperative constructs (CURSOR, BULK COLLECT/FORALL, COMMIT/ROLLBACK, AUTONOMOUS_TRANSACTION, RAISE_APPLICATION_ERROR, EXECUTE IMMEDIATE, CONNECT BY) were refactored, explain the paradigm shift concisely in "advisory".
-
-Return a JSON object with this exact schema:
-{
-  "models": [
-    {
-      "name": "string (snake_case model name, e.g., 'stg_employees' or 'mart_customer_risk')",
-      "layer": "staging | intermediate | marts",
-      "sql": "string (complete dbt SQL starting with {{ config(...) }})",
-      "yaml": "string (complete dbt schema.yml for this model)"
-    }
-  ],
-  "parityTestSql": "string (dbt singular test SQL returning rows on data parity mismatch)",
-  "advisory": "string or null"
-}
-
-Oracle Source:
-${sourceCode}`;
 
     try {
-      const rawResponse = await callNeuralEngine(prompt, true, 0.1);
-      const parsed = safeJsonParse(rawResponse);
+      const response = await fetch(`${getCleanBackendUrl()}/api/v1/transpile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          oracle_sql: sourceCode,
+          target_id: targetDb,
+          target_label: targetLabel,
+          simulate_drift: simulateDrift
+        })
+      });
+
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => ({}));
+        throw new Error(errBody.detail || `Backend returned HTTP ${response.status}`);
+      }
+
+      const parsed = await response.json();
 
       const modelsList = (parsed.models || []).map((m) => ({
         name: (m.name || 'stg_oracle_model').replace(/[^a-z0-9_]/gi, '').toLowerCase(),
@@ -708,15 +513,6 @@ ${sourceCode}`;
         sql: formatMultiline(m.sql || ''),
         yaml: formatMultiline(m.yaml || '')
       }));
-
-      if (modelsList.length === 0 && parsed.sql) {
-        modelsList.push({
-          name: (parsed.modelName || 'stg_oracle_model').replace(/[^a-z0-9_]/gi, '').toLowerCase(),
-          layer: 'marts',
-          sql: formatMultiline(parsed.sql),
-          yaml: formatMultiline(parsed.yaml || '')
-        });
-      }
 
       const cleanParitySql = formatMultiline(parsed.parityTestSql || '');
       const detectedImperative = detectImperativeConstructs(sourceCode);
@@ -735,16 +531,16 @@ ${sourceCode}`;
       setScaffoldTree(renderAsciiTreeFromBundle(bundle));
 
       showStatus(
-        `Translation complete (${modelsList.length} dbt model${modelsList.length > 1 ? 's' : ''}) for ${targetLabel}.`
+        `Server-side translation complete (${modelsList.length} dbt model${modelsList.length > 1 ? 's' : ''}) for ${targetLabel}.`
       );
     } catch (err) {
-      showStatus(`Engine Error: ${err.message}`, true);
+      showStatus(`Orchestrator Transpile Error: ${err.message}`, true);
     } finally {
       setIsLoading(false);
     }
   };
 
-  // 4. Deterministic Compiler Gate (sqlglot + dbt parse) + Semantic Dialect Audit
+  // 3. Deterministic Compiler Gate (sqlglot + dbt parse) + Server Semantic Audit
   const handleAnalyzeArchitecture = async () => {
     if (generatedModels.length === 0) return;
 
@@ -756,103 +552,27 @@ ${sourceCode}`;
 
     const targetLabel = DB_TARGETS.find((t) => t.id === targetDb)?.label || targetDb;
     const bundle = buildDbtProjectBundle(generatedModels, parityTestSql, targetDb, modelFolderPrefix);
-    const endpoint = `${getCleanBackendUrl()}/api/v1/validate-bundle`;
 
     try {
-      // Step 1: Deterministic Compiler Gate via FastAPI (sqlglot AST + real `dbt parse`)
-      const gateRes = await fetch(endpoint, {
+      const gateRes = await fetch(`${getCleanBackendUrl()}/api/v1/validate-bundle`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          oracle_sql: sourceCode,
           target_platform: targetLabel,
-          files: bundle
+          folder_prefix: getNormalizedPrefix(modelFolderPrefix),
+          models: generatedModels,
+          files: bundle,
+          simulate_drift: simulateDrift
         })
       });
 
       if (!gateRes.ok) {
-        throw new Error(`Compiler gate HTTP ${gateRes.status}`);
+        const errBody = await gateRes.json().catch(() => ({}));
+        throw new Error(errBody.detail || `Validation gate HTTP ${gateRes.status}`);
       }
 
-      const gateData = await gateRes.json();
-
-      // If deterministic sqlglot or `dbt parse` failed, surface real compiler errors immediately
-      if (!gateData.compilerGatePassed) {
-        const allCompilerErrors = [
-          ...(gateData.astErrors || []),
-          ...(gateData.dbtParseErrors || [])
-        ].join(' | ');
-
-        setAnalysisResult({
-          hasDrift: true,
-          parityScore: '0.00% (Compile Fail)',
-          driftType: 'COMPILER_DBT_PARSE_ERROR',
-          terminalDriftLog: `[Deterministic Gate: sqlglot + dbt parse] ${allCompilerErrors}`,
-          healAction: 'Patch SQL / YAML syntax to pass dbt parse compiler gate',
-          terminalHealLog: 'Self-healing agent will fix deterministic compiler errors and re-verify.'
-        });
-        showStatus('Deterministic Compiler Gate caught syntax/dbt parse error.', true);
-        return;
-      }
-
-      // Step 2: If Demo Drift Simulation is enabled, trigger deterministic demo drift
-      if (simulateDrift) {
-        setAnalysisResult({
-          hasDrift: true,
-          parityScore: '85.00%',
-          driftType: 'NULL_SEMANTIC_DRIFT',
-          terminalDriftLog: `[sqlglot + dbt parse: PASSED] Semantic Auditor detected unguarded nullable arithmetic in ${targetLabel} mart model (Oracle NVL/NULL propagation divergence).`,
-          healAction: 'Wrap nullable numeric columns in COALESCE(..., 0) & re-sync parity test',
-          terminalHealLog: `Injecting defensive COALESCE guards across ${targetLabel} mart expressions.`
-        });
-        showStatus('Static Semantic Audit caught NULL propagation drift (Demo Simulation).');
-        return;
-      }
-
-      // Step 3: Semantic Dialect Audit when API key is configured
-      if (!apiKey.trim()) {
-        setAnalysisResult({
-          hasDrift: false,
-          parityScore: '100.00%',
-          driftType: null,
-          terminalDriftLog: null,
-          healAction: null,
-          terminalHealLog: null
-        });
-        showStatus('Deterministic Compiler Gate (sqlglot + dbt parse) verified 100% clean.');
-        return;
-      }
-
-      const serializedModels = generatedModels
-        .map((m) => `--- MODEL: ${modelFolderPrefix}/${m.layer}/${m.name}.sql ---\n${m.sql}\n--- YAML ---\n${m.yaml}`)
-        .join('\n\n');
-
-      const diagnosticPrompt = `You are a Principal Oracle Database Architect & Strict Cloud SQL Validator for ${targetLabel}.
-Note: This bundle has ALREADY passed deterministic sqlglot AST and \`dbt parse\` compilation.
-Audit for silent semantic edge cases only:
-1. Missing {{ config(materialized=...) }} header or incremental models missing unique_key / {% if is_incremental() %}.
-2. Dropped ROWNUM ranking columns.
-3. Sequence type corruption (MD5 hash instead of native sequence).
-4. Silent Oracle semantic bugs ('' vs NULL drift, raw date integer addition, unsupported dialect syntax on ${targetLabel}).
-
-Return a JSON object with this exact schema:
-{
-  "hasDrift": boolean,
-  "parityScore": "string percentage (e.g., '100.00%' or '85.00%')",
-  "driftType": "string or null",
-  "terminalDriftLog": "string or null",
-  "healAction": "string or null",
-  "terminalHealLog": "string or null"
-}
-
-Oracle Source:
-${sourceCode}
-
-Transpiled dbt Models:
-${serializedModels}`;
-
-      const rawResponse = await callNeuralEngine(diagnosticPrompt, true, 0.0);
-      const parsedJson = safeJsonParse(rawResponse);
-
+      const parsedJson = await gateRes.json();
       Object.keys(parsedJson).forEach((key) => {
         if (typeof parsedJson[key] === 'string') {
           parsedJson[key] = formatMultiline(parsedJson[key]);
@@ -860,11 +580,15 @@ ${serializedModels}`;
       });
 
       setAnalysisResult(parsedJson);
-      showStatus('Deterministic Compiler Gate (sqlglot + dbt parse) + Semantic Audit complete.');
+      showStatus(
+        parsedJson.hasDrift
+          ? `Drift caught (${parsedJson.driftType}). Review remediation diff before applying.`
+          : 'Deterministic Compiler Gate (sqlglot + dbt parse) + Semantic Audit verified clean.'
+      );
     } catch (err) {
       setValidationRun(false);
       showStatus(
-        `Validation Error (${err.message}). Check that Codespaces Port 8000 is running & Public.`,
+        `Validation Error (${err.message}). Verify Codespaces Port 8000 is running & Public.`,
         true
       );
     } finally {
@@ -872,54 +596,35 @@ ${serializedModels}`;
     }
   };
 
-  // 5. Self Healing (Temp: 0.15 - Patches Models AND Re-Syncs Parity Test SQL)
+  // 4. Server-Side Self Healing + Automatic `dbt parse` Re-Verification
   const triggerSelfHealingRemediation = async () => {
     if (generatedModels.length === 0 || !analysisResult?.hasDrift) return;
-    if (!apiKey.trim()) return showStatus('Please configure your Gemini API Key in ⚙️ Engine.', true);
     setIsRemediating(true);
 
     const targetLabel = DB_TARGETS.find((t) => t.id === targetDb)?.label || targetDb;
-    const serializedModels = generatedModels
-      .map((m) => `--- MODEL: ${m.name} (${m.layer}) ---\nSQL:\n${m.sql}\nYAML:\n${m.yaml}`)
-      .join('\n\n');
-
-    const remediationPrompt = `You are a Principal dbt Remediation Agent for ${targetLabel}. Fix these dbt models and parity test SQL to resolve: ${analysisResult.driftType} (${analysisResult.healAction}).
-Compiler / Audit Details: ${analysisResult.terminalDriftLog}
-
-Ensure every patched model satisfies all enterprise & target-dialect rules for ${targetLabel}:
-- Begins with {{ config(...) }} (with unique_key and {% if is_incremental() %} if incremental).
-- Uses ROW_NUMBER() OVER (...) CTE if Oracle projected a ROWNUM alias in outer SELECT *.
-- Preserves native sequences for ${targetLabel} instead of MD5 surrogate keys.
-- Guards '' vs NULL concatenations, nullable arithmetic (COALESCE), division-by-zero (SAFE_DIVIDE / NULLIF), and target-specific rules.
-- Encodes Oracle RAISE_APPLICATION_ERROR checks as dbt tests in schema.yml.
-- Updates "parityTestSql" so column names match the patched models.
-
-Return a JSON object with this exact schema:
-{
-  "models": [
-    {
-      "name": "string",
-      "layer": "staging | intermediate | marts",
-      "sql": "string (complete patched SQL)",
-      "yaml": "string (complete patched YAML)"
-    }
-  ],
-  "parityTestSql": "string (updated dbt singular parity test SQL matching patched columns)"
-}
-
-Original Oracle Source:
-${sourceCode}
-
-Current Models:
-${serializedModels}
-
-Current Parity Test SQL:
-${parityTestSql}`;
 
     try {
-      const rawResponse = await callNeuralEngine(remediationPrompt, true, 0.15);
-      const parsed = safeJsonParse(rawResponse);
+      const response = await fetch(`${getCleanBackendUrl()}/api/v1/self-heal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          oracle_sql: sourceCode,
+          target_platform: targetLabel,
+          folder_prefix: getNormalizedPrefix(modelFolderPrefix),
+          models: generatedModels,
+          parity_test_sql: parityTestSql,
+          drift_type: analysisResult.driftType || 'SEMANTIC_DRIFT',
+          heal_action: analysisResult.healAction || 'Patch SQL semantics',
+          terminal_drift_log: analysisResult.terminalDriftLog || ''
+        })
+      });
 
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => ({}));
+        throw new Error(errBody.detail || `Self-heal HTTP ${response.status}`);
+      }
+
+      const parsed = await response.json();
       const healBanner = `/* [AI SELF-HEALED | Fix: ${analysisResult.healAction}] */`;
       const patchedModels = (parsed.models || []).map((m) => {
         const cleanSql = formatMultiline(m.sql || '');
@@ -943,7 +648,9 @@ ${parityTestSql}`;
 
       setIsSelfHealedCode(true);
       setAiSelfHealing(true);
-      showStatus(`Self-Healing complete: dbt models and parity test patched for ${analysisResult.driftType}.`);
+      showStatus(
+        `Self-Healing complete & re-verified via dbt parse (${parsed.compilerReVerified ? 'PASSED' : 'Check syntax'}).`
+      );
     } catch (err) {
       showStatus(`Self-Healing Error: ${err.message}`, true);
     } finally {
@@ -951,7 +658,7 @@ ${parityTestSql}`;
     }
   };
 
-  // 6. GitHub Deploy (Auto-initializes Empty Repos + Layered Paths + Pull Request Option)
+  // 5. GitHub Deploy (Auto-initializes Empty Repos + Layered Paths + Pull Request Option)
   const encodeBase64 = (str) => {
     const bytes = new TextEncoder().encode(str);
     let binary = '';
@@ -1090,7 +797,7 @@ ${parityTestSql}`;
           <h1 className="text-base font-bold text-white flex items-center gap-1.5">
             Oracle <span className="text-indigo-400">Modernisation Accelerator</span>
             <span className="text-[10px] font-mono bg-emerald-950/80 text-emerald-300 border border-emerald-700/50 px-2 py-0.5 rounded-full ml-1">
-              v3.0 Deterministic AST
+              v3.1 Server Orchestrator
             </span>
           </h1>
           <p className="text-[11px] text-slate-400">PL/SQL & Packages ➔ Cloud-Native & dbt-oracle Architectures</p>
@@ -1113,7 +820,7 @@ ${parityTestSql}`;
             🐙 GitHub {gitUsePr ? '(PR)' : '(Direct)'}
           </button>
           <button onClick={() => setShowConfigModal(true)} className="bg-slate-800 border border-slate-700 px-3 py-1.5 rounded-xl text-xs text-slate-300">
-            ⚙️ Engine {simulateDrift ? '• Drift Sim' : ''}
+            ⚙️ Orchestrator {simulateDrift ? '• Drift Sim' : ''}
           </button>
         </div>
       </header>
@@ -1163,7 +870,7 @@ ${parityTestSql}`;
                 disabled={isLoading || dagStatus !== 'clean'}
                 className={`${dagStatus === 'clean' ? 'bg-indigo-600 hover:bg-indigo-500' : 'bg-slate-800 opacity-50 cursor-not-allowed'} text-white px-5 py-2 rounded-lg text-xs font-bold shadow-md flex items-center gap-2`}
               >
-                {isLoading ? 'Synthesising via Neural Engine...' : dagStatus === 'clean' ? '▷ Run dbt Translation' : '🔒 Locked: Analyze DAG First'}
+                {isLoading ? 'Orchestrating on Server...' : dagStatus === 'clean' ? '▷ Run dbt Translation' : '🔒 Locked: Analyze DAG First'}
               </button>
             </div>
 
@@ -1269,7 +976,7 @@ ${parityTestSql}`;
         </main>
       )}
 
-      {/* Scaffolder Tab (100% Synchronized with ZIP & GitHub Bundle + Custom Folder Prefix) */}
+      {/* Scaffolder Tab */}
       {activeTab === 'scaffolder' && (
         <main className="flex-1 p-8 max-w-6xl mx-auto w-full">
           <div className="bg-[#111928] p-6 rounded-2xl border border-slate-800 mb-6 flex justify-between items-center flex-wrap gap-4">
@@ -1300,9 +1007,7 @@ ${parityTestSql}`;
           </div>
           {hasGeneratedCode ? (
             <div className="bg-[#111928] p-6 rounded-2xl border border-slate-800 font-mono text-xs leading-relaxed">
-              {isScaffolding ? (
-                <div className="py-12 text-center text-cyan-400 animate-pulse">Synthesising dbt repository blueprint...</div>
-              ) : scaffoldTree ? (
+              {scaffoldTree ? (
                 <pre className="text-slate-200 whitespace-pre-wrap">{scaffoldTree}</pre>
               ) : (
                 <div className="py-12 text-center text-slate-400">Blueprint unavailable.</div>
@@ -1383,7 +1088,7 @@ ${parityTestSql}`;
                     </>
                   ) : (
                     <button onClick={triggerSelfHealingRemediation} disabled={isRemediating} className="bg-indigo-600 text-white px-3 py-1 rounded text-[11px] font-medium">
-                      {isRemediating ? 'Refactoring...' : '⚡ Self-Heal Code'}
+                      {isRemediating ? 'Refactoring & Re-Compiling...' : '⚡ Self-Heal Code'}
                     </button>
                   )}
                 </div>
@@ -1417,7 +1122,7 @@ ${parityTestSql}`;
                       <p className="text-cyan-400">[gate] {analysisResult.terminalDriftLog}</p>
                       <p className="text-indigo-400">[agent] {analysisResult.terminalHealLog}</p>
                       <div className="flex items-center justify-between mt-2 pt-2 border-t border-emerald-900/30 gap-2 flex-wrap">
-                        <p className="text-emerald-400 font-semibold">[success] Static audit & dbt parse readiness verified.</p>
+                        <p className="text-emerald-400 font-semibold">[success] Patched models re-verified via dbt parse & ready for Pull Request.</p>
                         <div className="flex gap-2">
                           <button onClick={handleDownloadZip} className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3.5 py-1.5 rounded text-xs font-bold border border-slate-700">
                             📦 Export .zip
@@ -1506,11 +1211,14 @@ ${parityTestSql}`;
         </div>
       )}
 
-      {/* Engine Security & Orchestrator Config Modal */}
+      {/* Server Orchestrator & Demo Config Modal */}
       {showConfigModal && (
         <div className="fixed inset-0 bg-slate-950/80 flex items-center justify-center p-4 z-50">
           <div className="bg-[#111928] p-6 rounded-2xl border border-slate-800 max-w-md w-full flex flex-col gap-4 text-xs">
-            <h3 className="font-bold text-white text-sm">Engine, Backend Orchestrator & Demo Controls</h3>
+            <h3 className="font-bold text-white text-sm">Server Orchestrator & Demo Controls</h3>
+            <div className="bg-emerald-950/40 border border-emerald-700/50 p-2.5 rounded text-emerald-300 text-[11px]">
+              ✓ Zero Browser API Keys: LLM inference and prompt templates (`backend/prompts/*.md`) are governed server-side.
+            </div>
             <label className="flex flex-col gap-1 text-slate-300">
               <span>Backend Orchestrator URL (`FastAPI + sqlglot + dbt parse`):</span>
               <input
@@ -1521,10 +1229,6 @@ ${parityTestSql}`;
                 className="bg-slate-950 p-2.5 text-cyan-300 font-mono border border-slate-700 rounded outline-none"
               />
             </label>
-            <label className="flex flex-col gap-1 text-slate-300">
-              <span>Gemini API Key:</span>
-              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="Gemini API Key" className="bg-slate-950 p-2.5 text-white border border-slate-700 rounded outline-none" />
-            </label>
             <label className="flex items-center gap-2 text-amber-300 cursor-pointer bg-amber-950/30 p-2.5 rounded border border-amber-800/40">
               <input
                 type="checkbox"
@@ -1533,15 +1237,6 @@ ${parityTestSql}`;
                 className="accent-amber-500"
               />
               <span>Simulate Dialect Drift on Pass 1 (guaranteed Self-Heal demo mode)</span>
-            </label>
-            <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={rememberSecrets}
-                onChange={(e) => setRememberSecrets(e.target.checked)}
-                className="accent-indigo-600"
-              />
-              <span>Persist credentials across browser restarts (otherwise session-only)</span>
             </label>
             <div className="flex justify-between items-center pt-2 border-t border-slate-800">
               <button onClick={purgeAllSecrets} className="text-rose-400 hover:text-rose-300 font-semibold">

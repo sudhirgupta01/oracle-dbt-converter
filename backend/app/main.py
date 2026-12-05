@@ -1,11 +1,14 @@
+import json
 import os
+from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from google import genai
+from google.genai import types
 from app.compiler_gate import detect_ast_cycles, run_compiler_gate
 
-app = FastAPI(title="Oracle Modernisation Accelerator Backend", version="3.0.0")
+app = FastAPI(title="Oracle Modernisation Accelerator Orchestrator", version="3.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -14,19 +17,90 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
+SERVER_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+
+
+def load_prompt(filename: str) -> str:
+    path = PROMPTS_DIR / filename
+    if not path.exists():
+        raise HTTPException(status_code=500, detail=f"Missing prompt governance file: {filename}")
+    return path.read_text(encoding="utf-8")
+
+
+def call_gemini_json(prompt_text: str, temperature: float = 0.1) -> dict:
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="GEMINI_API_KEY is not set on the backend server. Export it in the backend terminal.",
+        )
+
+    client = genai.Client(api_key=api_key)
+    last_err = None
+
+    for model_name in SERVER_MODELS:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt_text,
+                config=types.GenerateContentConfig(
+                    temperature=temperature,
+                    response_mime_type="application/json",
+                ),
+            )
+            raw = resp.text or ""
+            start = raw.find("{")
+            end = raw.rfind("}")
+            if start == -1 or end == -1:
+                raise ValueError("Model response did not contain valid JSON.")
+            return json.loads(raw[start : end + 1])
+        except Exception as exc:
+            last_err = exc
+
+    raise HTTPException(status_code=502, detail=f"Server LLM Orchestrator Error: {str(last_err)}")
+
 
 class DagRequest(BaseModel):
     oracle_sql: str
 
 
+class TranspileRequest(BaseModel):
+    oracle_sql: str
+    target_id: str
+    target_label: str
+    simulate_drift: bool = False
+
+
 class ValidateBundleRequest(BaseModel):
+    oracle_sql: str
     target_platform: str
+    folder_prefix: str = "models"
+    models: list[dict]
     files: dict[str, str]
+    simulate_drift: bool = False
+
+
+class SelfHealRequest(BaseModel):
+    oracle_sql: str
+    target_platform: str
+    folder_prefix: str = "models"
+    models: list[dict]
+    parity_test_sql: str
+    drift_type: str
+    heal_action: str
+    terminal_drift_log: str
 
 
 @app.get("/")
 def health_check():
-    return {"status": "Backend server is running cleanly!"}
+    prompts = [p.name for p in sorted(PROMPTS_DIR.glob("*.md"))] if PROMPTS_DIR.exists() else []
+    return {
+        "status": "Backend orchestrator running cleanly!",
+        "version": "3.1.0",
+        "serverKeyConfigured": bool(os.environ.get("GEMINI_API_KEY")),
+        "promptRegistry": prompts,
+    }
 
 
 @app.post("/api/v1/analyze-dag")
@@ -35,18 +109,10 @@ async def analyze_dag(req: DagRequest):
 
     suggested_fix = None
     if result["hasLoop"]:
-        api_key = os.environ.get("GEMINI_API_KEY")
-        if not api_key:
-            raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not set on the server.")
-        client = genai.Client(api_key=api_key)
-        resp = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=(
-                "Untangle the circular dependency in this Oracle SQL into a linear DAG. "
-                f"Detected cycles: {result['cycles']}.\n\n{req.oracle_sql}"
-            ),
-        )
-        suggested_fix = resp.text
+        template = load_prompt("01_dag_architect.md")
+        prompt = f"{template}\n\nDetected cycles: {result['cycles']}\n\nOracle Source:\n{req.oracle_sql}"
+        parsed = call_gemini_json(prompt, temperature=0.0)
+        suggested_fix = parsed.get("suggestedCodeFix")
 
     return {
         **result,
@@ -55,6 +121,107 @@ async def analyze_dag(req: DagRequest):
     }
 
 
+@app.post("/api/v1/transpile")
+async def transpile_sql(req: TranspileRequest):
+    template = load_prompt("02_dbt_transpiler.md")
+
+    oracle_override = ""
+    if req.target_id == "oracle":
+        oracle_override = (
+            "\nSPECIAL TARGET OVERRIDE FOR ORACLE (dbt-oracle):\n"
+            "- Refactor legacy Oracle PL/SQL into modular dbt-oracle models staying on Oracle Database.\n"
+            "- PRESERVE native Oracle SQL functions (NVL, DECODE, SYSDATE, TRUNC, CONNECT BY PRIOR, .NEXTVAL).\n"
+            "- Focus on decomposing packages, cursors, and temp tables into staging -> intermediate -> marts.\n"
+        )
+
+    demo_drift_instruction = ""
+    if req.simulate_drift:
+        demo_drift_instruction = (
+            "\nDEMO DRIFT SIMULATION ACTIVE:\n"
+            "- Intentionally leave ONE nullable numeric addition or division unguarded in the final mart model "
+            "so Dual Run Validation catches a realistic NULL_SEMANTIC_DRIFT for live remediation demo.\n"
+        )
+
+    prompt = (
+        template.replace("{{TARGET_LABEL}}", req.target_label)
+        .replace("{{ORACLE_OVERRIDE}}", oracle_override)
+        .replace("{{DEMO_DRIFT_INSTRUCTION}}", demo_drift_instruction)
+        + f"\n\nOracle Source:\n{req.oracle_sql}"
+    )
+
+    return call_gemini_json(prompt, temperature=0.1)
+
+
 @app.post("/api/v1/validate-bundle")
 async def validate_bundle(req: ValidateBundleRequest):
-    return run_compiler_gate(req.target_platform, req.files)
+    # Step 1: Deterministic sqlglot AST + `dbt parse` compiler gate
+    gate = run_compiler_gate(req.target_platform, req.files)
+    if not gate["compilerGatePassed"]:
+        errors = " | ".join(gate["astErrors"] + gate["dbtParseErrors"])
+        return {
+            "hasDrift": True,
+            "parityScore": "0.00% (Compile Fail)",
+            "driftType": "COMPILER_DBT_PARSE_ERROR",
+            "terminalDriftLog": f"[Deterministic Gate: sqlglot + dbt parse] {errors}",
+            "healAction": "Patch SQL / YAML syntax to pass dbt parse compiler gate",
+            "terminalHealLog": "Self-healing agent will fix deterministic compiler errors and re-compile.",
+        }
+
+    # Step 2: Demo Drift Simulation if enabled
+    if req.simulate_drift:
+        return {
+            "hasDrift": True,
+            "parityScore": "85.00%",
+            "driftType": "NULL_SEMANTIC_DRIFT",
+            "terminalDriftLog": (
+                f"[sqlglot + dbt parse: PASSED] Semantic Auditor detected unguarded nullable arithmetic "
+                f"in {req.target_platform} mart model (Oracle NVL/NULL propagation divergence)."
+            ),
+            "healAction": "Wrap nullable numeric columns in COALESCE(..., 0) & re-sync parity test",
+            "terminalHealLog": f"Injecting defensive COALESCE guards across {req.target_platform} mart expressions.",
+        }
+
+    # Step 3: Server-side Semantic Dialect Audit
+    template = load_prompt("03_semantic_auditor.md")
+    serialized_models = "\n\n".join(
+        f"--- MODEL: {req.folder_prefix}/{m.get('layer')}/{m.get('name')}.sql ---\n{m.get('sql')}\n--- YAML ---\n{m.get('yaml')}"
+        for m in req.models
+    )
+    prompt = (
+        template.replace("{{TARGET_LABEL}}", req.target_platform)
+        + f"\n\nOracle Source:\n{req.oracle_sql}\n\nTranspiled dbt Models:\n{serialized_models}"
+    )
+    return call_gemini_json(prompt, temperature=0.0)
+
+
+@app.post("/api/v1/self-heal")
+async def self_heal_bundle(req: SelfHealRequest):
+    template = load_prompt("04_self_healer.md")
+    serialized_models = "\n\n".join(
+        f"--- MODEL: {m.get('name')} ({m.get('layer')}) ---\nSQL:\n{m.get('sql')}\nYAML:\n{m.get('yaml')}"
+        for m in req.models
+    )
+    prompt = (
+        template.replace("{{TARGET_LABEL}}", req.target_platform)
+        .replace("{{DRIFT_TYPE}}", req.drift_type)
+        .replace("{{HEAL_ACTION}}", req.heal_action)
+        .replace("{{TERMINAL_DRIFT_LOG}}", req.terminal_drift_log)
+        + f"\n\nOriginal Oracle Source:\n{req.oracle_sql}\n\nCurrent Models:\n{serialized_models}"
+        + f"\n\nCurrent Parity Test SQL:\n{req.parity_test_sql}"
+    )
+
+    healed = call_gemini_json(prompt, temperature=0.15)
+    patched_models = healed.get("models", [])
+
+    # Re-verify patched models deterministically with `sqlglot` + `dbt parse`
+    verify_files = {
+        "dbt_project.yml": "name: 'verify_patch'\nversion: '1.0.0'\nconfig-version: 2\nprofile: 'migration_profile'\nmodel-paths: ['models']\n"
+    }
+    for m in patched_models:
+        name = m.get("name", "model")
+        layer = m.get("layer", "marts")
+        verify_files[f"models/{layer}/{name}.sql"] = m.get("sql", "")
+
+    recheck = run_compiler_gate(req.target_platform, verify_files)
+    healed["compilerReVerified"] = recheck["compilerGatePassed"]
+    return healed
