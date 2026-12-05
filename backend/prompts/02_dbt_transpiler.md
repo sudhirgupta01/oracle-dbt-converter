@@ -38,6 +38,7 @@ Strictly obey ALL 10 architectural & semantic rules:
 
 8. PROCEDURAL VALIDATIONS TO SCHEMA.YML ASSERTIONS:
 - Encode PL/SQL validation checks (RAISE_APPLICATION_ERROR, negative value checks) as dbt tests in schema.yml (e.g., dbt_utils.expression_is_true, accepted_values, not_null).
+- YAML SYNTAX RULE (dbt 1.12+): Never place a trailing colon after simple tests (write `- unique` and `- not_null`, NEVER `- unique:` or `- not_null:`). Only use a colon when passing a non-empty dictionary of arguments (e.g., `- accepted_values: { values: ['E1', 'M1'] }`).
 
 9. AUTOMATED PARITY TEST SQL:
 - Generate a standalone dbt singular test query in "parityTestSql" that returns failing rows if row counts or key numeric totals diverge from expected source invariants.
