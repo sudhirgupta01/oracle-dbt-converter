@@ -2,6 +2,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections import defaultdict
 from pathlib import Path
 import yaml
 import sqlglot
@@ -34,6 +35,21 @@ SIMPLE_TESTS = {
     "dbt_utils.at_least_one",
     "dbt_utils.not_constant",
 }
+
+IGNORED_TABLES = {"dual", ""}
+
+SQLPLUS_LINE_RE = re.compile(
+    r"(?im)^\s*(?:SET\s+\w+.*|PROMPT\b.*|SPOOL\b.*|SHOW\s+ERR.*|WHENEVER\b.*|"
+    r"DEFINE\b.*|UNDEFINE\b.*|ACCEPT\b.*|EXIT\b.*|QUIT\b.*|ALTER\s+SESSION\b.*|/\s*)$"
+)
+
+SQL_START_RE = re.compile(
+    r"(?is)^(?:"
+    r"WITH\b|SELECT\b|INSERT\b|MERGE\b|UPDATE\b|DELETE\b|CURSOR\b|EXECUTE\s+IMMEDIATE\b|"
+    r"CREATE\s+(?:OR\s+REPLACE\s+)?(?:FORCE\s+|NOFORCE\s+)?(?:EDITIONABLE\s+|NONEDITIONABLE\s+)?"
+    r"(?:GLOBAL\s+TEMPORARY\s+|PRIVATE\s+TEMPORARY\s+)?(?:MATERIALIZED\s+VIEW|VIEW|TABLE)\b"
+    r")"
+)
 
 
 def extract_sources_from_sql(sql_texts: list) -> list:
@@ -277,7 +293,6 @@ def sanitize_dbt_schema_yaml(
 
         clean_doc = {"version": 2}
 
-        # Merge existing or injected sources cleanly
         merged_sources = {}
         for src_list in (parsed.get("sources") or [], sources_block or []):
             if not isinstance(src_list, list):
@@ -369,43 +384,460 @@ def _prepare_sql_for_ast(content: str) -> str:
     return cleaned.strip()
 
 
-def detect_ast_cycles(oracle_sql: str) -> dict:
-    """Checks Oracle SQL for circular view dependencies using strict grammar rules."""
-    edges = {}
-    anti_patterns = []
+# ---------------------------------------------------------------------------
+# Universal Deterministic Oracle SQL / PL/SQL DAG & Cycle Analyzer
+# ---------------------------------------------------------------------------
 
-    if "EXECUTE IMMEDIATE" in oracle_sql.upper():
-        anti_patterns.append("DYNAMIC_SQL_EXECUTE_IMMEDIATE")
-    if "@" in oracle_sql:
-        anti_patterns.append("REMOTE_DB_LINK_DETECTED")
+def _normalize_obj_name(raw: str) -> str:
+    if not raw:
+        return ""
+    cleaned = raw.strip().strip('"').strip("'").strip("`")
+    if "@" in cleaned:
+        cleaned = cleaned.split("@", 1)[0]
+    if "." in cleaned:
+        cleaned = cleaned.split(".")[-1]
+    cleaned = cleaned.strip().strip('"').strip("'").lower()
+    return "" if cleaned in IGNORED_TABLES else cleaned
+
+
+def _strip_comments_preserve_strings(sql: str) -> str:
+    """Removes -- and /* */ comments without corrupting quoted strings."""
+    out = []
+    i, n = 0, len(sql)
+    in_single = False
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if in_single:
+            out.append(ch)
+            if ch == "'" and nxt == "'":
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+        elif ch == "-" and nxt == "-":
+            while i < n and sql[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i += 2
+            out.append(" ")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _split_sql_statements(sql: str) -> list:
+    """Quote-aware semicolon splitter."""
+    stmts = []
+    buf = []
+    i, n = 0, len(sql)
+    in_single = False
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch == ";":
+            chunk = "".join(buf).strip()
+            if chunk:
+                stmts.append(chunk)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+def _extract_tables_from_node(node, exclude_ctes: set) -> set:
+    tables = set()
+    if node is None:
+        return tables
+    for tbl in node.find_all(exp.Table):
+        name = _normalize_obj_name(tbl.name)
+        if name and name not in exclude_ctes:
+            tables.add(name)
+    return tables
+
+
+def _extract_target_name(node) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, exp.Schema):
+        node = node.this
+    if isinstance(node, exp.Table):
+        return _normalize_obj_name(node.name)
+    if isinstance(node, exp.Identifier):
+        return _normalize_obj_name(node.name)
+    return ""
+
+
+def _regex_fallback_lineage(stmt: str) -> list:
+    """Deterministic fallback for Oracle-specific syntax (INSERT ALL/FIRST, PIVOT, MODEL)."""
+    results = []
+    ctes = {
+        _normalize_obj_name(m)
+        for m in re.findall(r"(?i)(?:WITH|,)\s+([a-zA-Z0-9_$\"]+)\s+AS\s*\(", stmt)
+    }
+
+    source_tables = {
+        _normalize_obj_name(m)
+        for m in re.findall(
+            r"(?i)\b(?:FROM|JOIN|USING)\s+([a-zA-Z0-9_$.@\"]+)(?!\s*\()", stmt
+        )
+    }
+    for from_clause in re.findall(
+        r"(?is)\bFROM\s+([\s\S]+?)(?:\bWHERE\b|\bGROUP\s+BY\b|\bORDER\s+BY\b|\bHAVING\b|\bCONNECT\s+BY\b|\bUNION\b|\)|$)",
+        stmt,
+    ):
+        for part in from_clause.split(","):
+            tokens = re.findall(r"[a-zA-Z0-9_$.@\"]+", part.strip())
+            if tokens and tokens[0].upper() not in {"SELECT", "LATERAL", "TABLE", "XMLTABLE", "JSON_TABLE"}:
+                name = _normalize_obj_name(tokens[0])
+                if name:
+                    source_tables.add(name)
+
+    source_tables = {t for t in source_tables if t and t not in ctes}
+
+    if re.match(r"(?is)^CREATE\s+(?:OR\s+REPLACE\s+)?(?:FORCE\s+|NOFORCE\s+)?(?:MATERIALIZED\s+VIEW|VIEW)\s+([a-zA-Z0-9_$.\"]+)", stmt):
+        m = re.match(r"(?is)^CREATE\s+(?:OR\s+REPLACE\s+)?(?:FORCE\s+|NOFORCE\s+)?(?:MATERIALIZED\s+VIEW|VIEW)\s+([a-zA-Z0-9_$.\"]+)", stmt)
+        tgt = _normalize_obj_name(m.group(1))
+        if tgt:
+            results.append((tgt, source_tables))
+    elif re.match(r"(?is)^CREATE\s+(?:GLOBAL\s+TEMPORARY\s+|PRIVATE\s+TEMPORARY\s+)?TABLE\s+([a-zA-Z0-9_$.\"]+)", stmt):
+        m = re.match(r"(?is)^CREATE\s+(?:GLOBAL\s+TEMPORARY\s+|PRIVATE\s+TEMPORARY\s+)?TABLE\s+([a-zA-Z0-9_$.\"]+)", stmt)
+        tgt = _normalize_obj_name(m.group(1))
+        if tgt and "SELECT" in stmt.upper():
+            results.append((tgt, source_tables))
+    elif re.match(r"(?is)^MERGE\s+INTO\s+([a-zA-Z0-9_$.\"]+)", stmt):
+        m = re.match(r"(?is)^MERGE\s+INTO\s+([a-zA-Z0-9_$.\"]+)", stmt)
+        tgt = _normalize_obj_name(m.group(1))
+        if tgt:
+            results.append((tgt, source_tables))
+    elif re.match(r"(?is)^INSERT\s+(?:ALL|FIRST)\b", stmt):
+        tgts = [_normalize_obj_name(t) for t in re.findall(r"(?i)\bINTO\s+([a-zA-Z0-9_$.\"]+)", stmt)]
+        for tgt in dict.fromkeys(t for t in tgts if t):
+            results.append((tgt, source_tables))
+    elif re.match(r"(?is)^INSERT\s+INTO\s+([a-zA-Z0-9_$.\"]+)", stmt):
+        m = re.match(r"(?is)^INSERT\s+INTO\s+([a-zA-Z0-9_$.\"]+)", stmt)
+        tgt = _normalize_obj_name(m.group(1))
+        if tgt:
+            results.append((tgt, source_tables))
+    elif re.match(r"(?is)^UPDATE\s+([a-zA-Z0-9_$.\"]+)", stmt):
+        m = re.match(r"(?is)^UPDATE\s+([a-zA-Z0-9_$.\"]+)", stmt)
+        tgt = _normalize_obj_name(m.group(1))
+        if tgt:
+            results.append((tgt, source_tables - {tgt}))
+    elif re.match(r"(?is)^DELETE\s+(?:FROM\s+)?([a-zA-Z0-9_$.\"]+)", stmt):
+        m = re.match(r"(?is)^DELETE\s+(?:FROM\s+)?([a-zA-Z0-9_$.\"]+)", stmt)
+        tgt = _normalize_obj_name(m.group(1))
+        if tgt and (source_tables - {tgt}):
+            results.append((tgt, source_tables - {tgt}))
+
+    return results
+
+
+def _parse_single_oracle_stmt(stmt: str, flags: list) -> list:
+    """Extracts (target, upstream_sources_set) tuples from a single SQL statement."""
+    if re.match(r"(?is)^INSERT\s+(?:ALL|FIRST)\b", stmt):
+        flags.append("ORACLE_MULTI_TABLE_INSERT_DETECTED")
+        return _regex_fallback_lineage(stmt)
 
     try:
-        statements = sqlglot.parse(oracle_sql, read="oracle")
-        for stmt in statements:
-            if not stmt:
-                continue
-            target = stmt.find(exp.Create)
-            target_name = target.this.name.lower() if target and target.this else "anonymous_block"
-            deps = {
-                tbl.name.lower()
-                for tbl in stmt.find_all(exp.Table)
-                if tbl.name and tbl.name.lower() != target_name
-            }
-            edges[target_name] = list(deps)
+        ast = sqlglot.parse_one(stmt, read="oracle")
     except Exception as exc:
-        anti_patterns.append(f"AST_PARSE_WARNING: {str(exc)}")
+        fallback = _regex_fallback_lineage(stmt)
+        if fallback:
+            flags.append("REGEX_LINEAGE_FALLBACK_USED")
+            return fallback
+        flags.append(f"AST_PARSE_WARNING: {str(exc).splitlines()[0]}")
+        return []
 
-    cycles = []
-    for node, deps in edges.items():
-        for dep in deps:
-            if node in edges.get(dep, []):
-                cycles.append(f"{node} <-> {dep}")
+    cte_names = {_normalize_obj_name(c.alias) for c in ast.find_all(exp.CTE) if c.alias}
+    results = []
+
+    if isinstance(ast, exp.Create):
+        tgt = _extract_target_name(ast.this)
+        kind = str(ast.args.get("kind") or "").upper()
+        sources = _extract_tables_from_node(ast.expression, cte_names)
+        if tgt and (sources or "VIEW" in kind):
+            results.append((tgt, sources))
+
+    elif isinstance(ast, exp.Merge):
+        tgt = _extract_target_name(ast.this)
+        sources = set()
+        using_node = ast.args.get("using")
+        if using_node is not None:
+            sources |= _extract_tables_from_node(using_node, cte_names)
+        for when_node in ast.args.get("whens") or []:
+            for subq in when_node.find_all((exp.Select, exp.Subquery)):
+                sources |= _extract_tables_from_node(subq, cte_names)
+        if tgt:
+            results.append((tgt, sources))
+
+    elif isinstance(ast, exp.Insert):
+        tgt = _extract_target_name(ast.this)
+        sources = _extract_tables_from_node(ast.expression, cte_names)
+        if tgt:
+            results.append((tgt, sources))
+
+    elif isinstance(ast, exp.Update):
+        tgt = _extract_target_name(ast.this)
+        sources = set()
+        for arg_key in ("from", "from_", "joins", "where", "expressions"):
+            arg_val = ast.args.get(arg_key)
+            if isinstance(arg_val, list):
+                for item in arg_val:
+                    sources |= _extract_tables_from_node(item, cte_names)
+            elif isinstance(arg_val, exp.Expression):
+                sources |= _extract_tables_from_node(arg_val, cte_names)
+        if tgt:
+            results.append((tgt, sources))
+
+    elif isinstance(ast, exp.Delete):
+        tgt = _extract_target_name(ast.this)
+        sources = _extract_tables_from_node(ast.args.get("where"), cte_names)
+        if tgt and sources:
+            results.append((tgt, sources))
+
+    elif isinstance(ast, (exp.Select, exp.Union)):
+        sources = _extract_tables_from_node(ast, cte_names)
+        if sources:
+            results.append(("__standalone_select__", sources))
+
+    return results
+
+
+def _unwrap_plsql_prefix(chunk: str, cursor_sources: dict, loop_stack: list, flags: list):
+    """Strips PL/SQL procedural wrappers (PROCEDURE/PACKAGE/TRIGGER/BEGIN/IF/LOOP) to expose inner SQL."""
+    text = chunk.strip()
+
+    if re.match(r"(?is)^END\s+LOOP\b", text):
+        if loop_stack:
+            loop_stack.pop()
+        return "", set()
+
+    for _ in range(15):
+        text = text.strip()
+        if not text or SQL_START_RE.match(text):
+            break
+
+        # Strip <<label>>
+        m = re.match(r"(?is)^<<\s*\w+\s*>>\s*", text)
+        if m:
+            text = text[m.end():]
+            continue
+
+        # Trigger header
+        m = re.match(
+            r"(?is)^CREATE\s+(?:OR\s+REPLACE\s+)?(?:EDITIONABLE\s+|NONEDITIONABLE\s+)?TRIGGER\b[\s\S]*?(?=\b(?:DECLARE|BEGIN)\b)",
+            text,
+        )
+        if m:
+            flags.append("PLSQL_TRIGGER_DETECTED")
+            text = text[m.end():]
+            continue
+
+        # Procedure / Function / Package header (standalone or nested inside PACKAGE BODY)
+        m = re.match(
+            r"(?is)^(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:EDITIONABLE\s+|NONEDITIONABLE\s+)?)?"
+            r"(?:PROCEDURE|FUNCTION|PACKAGE(?:\s+BODY)?)\b[\s\S]*?\b(?:AS|IS)\b\s*",
+            text,
+        )
+        if m:
+            flags.append("PLSQL_PROCEDURAL_BLOCK_UNWRAPPED")
+            text = text[m.end():]
+            continue
+
+        # FOR rec IN (SELECT ...) LOOP
+        m = re.match(r"(?is)^FOR\s+\w+\s+IN\s*\(([\s\S]*?)\)\s*LOOP\s*", text)
+        if m:
+            inner_deps = _parse_single_oracle_stmt(m.group(1).strip(), flags)
+            srcs = set()
+            for _, s in inner_deps:
+                srcs |= s
+            loop_stack.append(srcs)
+            flags.append("PLSQL_CURSOR_LOOP_DETECTED")
+            text = text[m.end():]
+            continue
+
+        # FOR rec IN cursor_name LOOP
+        m = re.match(r"(?is)^FOR\s+\w+\s+IN\s+(\w+)(?:\([^)]*\))?\s*LOOP\s*", text)
+        if m:
+            cname = m.group(1).lower()
+            loop_stack.append(set(cursor_sources.get(cname, set())))
+            flags.append("PLSQL_CURSOR_LOOP_DETECTED")
+            text = text[m.end():]
+            continue
+
+        # WHILE ... LOOP
+        m = re.match(r"(?is)^WHILE\b[\s\S]*?\bLOOP\b\s*", text)
+        if m:
+            loop_stack.append(set())
+            text = text[m.end():]
+            continue
+
+        # IF / ELSIF / WHEN ... THEN
+        m = re.match(r"(?is)^(?:ELSIF|IF|WHEN)\b[\s\S]*?\bTHEN\b\s*", text)
+        if m:
+            text = text[m.end():]
+            continue
+
+        # Block keywords
+        m = re.match(r"(?is)^(?:DECLARE|BEGIN|ELSE|LOOP|EXCEPTION)\b\s*", text)
+        if m:
+            text = text[m.end():]
+            continue
+
+        break
+
+    inherited = set()
+    for s in loop_stack:
+        inherited |= s
+    return text, inherited
+
+
+def _find_all_cycles(edges: dict) -> list:
+    """Detects 2-node loops, multi-hop cycles (A -> B -> C -> A), and self-referencing DML (A -> A)."""
+    formatted_cycles = []
+    seen_canonical = set()
+
+    # 1. Self-referencing loops (e.g., MERGE/INSERT reading from same target table)
+    for node in sorted(edges.keys()):
+        if node in edges[node]:
+            formatted_cycles.append(f"{node} -> {node} (self-referencing DML)")
+
+    # 2. Multi-node simple cycles via DFS
+    nodes = sorted(edges.keys())
+
+    def dfs(start: str, current: str, path: list, visited: set):
+        for nxt in sorted(edges.get(current, [])):
+            if nxt == current:
+                continue
+            if nxt == start and len(path) >= 2:
+                min_idx = path.index(min(path))
+                canonical = tuple(path[min_idx:] + path[:min_idx])
+                if canonical not in seen_canonical:
+                    seen_canonical.add(canonical)
+                    if len(path) == 2:
+                        formatted_cycles.append(f"{path[0]} <-> {path[1]}")
+                    else:
+                        formatted_cycles.append(" -> ".join(path + [start]))
+            elif nxt not in visited and nxt in edges:
+                visited.add(nxt)
+                dfs(start, nxt, path + [nxt], visited)
+                visited.remove(nxt)
+
+    for node in nodes:
+        dfs(node, node, [node], {node})
+
+    return formatted_cycles
+
+
+def detect_ast_cycles(oracle_sql: str) -> dict:
+    """Universal deterministic Oracle SQL / PL/SQL dependency & cycle detector."""
+    if not oracle_sql or not oracle_sql.strip():
+        return {"hasLoop": False, "cycles": [], "edges": {}, "antiPatterns": []}
+
+    cleaned = _strip_comments_preserve_strings(oracle_sql)
+    cleaned = SQLPLUS_LINE_RE.sub("", cleaned)
+
+    anti_patterns = []
+    if re.search(r"(?i)\bEXECUTE\s+IMMEDIATE\b", cleaned):
+        anti_patterns.append("DYNAMIC_SQL_EXECUTE_IMMEDIATE")
+    # Flag Oracle DB links (table@dblink) outside quoted string literals
+    no_strings = re.sub(r"'(?:[^']|'')*'", "", cleaned)
+    if re.search(r"[a-zA-Z0-9_\"]@[a-zA-Z0-9_]", no_strings):
+        anti_patterns.append("REMOTE_DB_LINK_DETECTED")
+
+    chunks = _split_sql_statements(cleaned)
+    edges_set = defaultdict(set)
+    cursor_sources = {}
+    loop_stack = []
+    standalone_reads = set()
+
+    for chunk in chunks:
+        stripped = chunk.strip()
+        if not stripped:
+            continue
+
+        if re.match(r"(?is)^(?:COMMIT|ROLLBACK|SAVEPOINT)\b", stripped):
+            anti_patterns.append("TRANSACTION_CONTROL_COMMIT_ROLLBACK")
+            continue
+
+        if re.match(r"(?is)^(?:END(?:\s+(?:IF|CASE|[a-zA-Z0-9_$\"]+))?|DBMS_OUTPUT\.|RAISE\b|NULL\b|CLOSE\b|OPEN\b|FETCH\b)", stripped):
+            continue
+
+        stmt, inherited_sources = _unwrap_plsql_prefix(
+            stripped, cursor_sources, loop_stack, anti_patterns
+        )
+        if not stmt:
+            continue
+
+        # Track CURSOR declarations for downstream loop lineage
+        m_cur = re.match(r"(?is)^CURSOR\s+(\w+)(?:\([^)]*\))?\s+IS\s+([\s\S]+)$", stmt)
+        if m_cur:
+            cname = m_cur.group(1).lower()
+            c_deps = _parse_single_oracle_stmt(m_cur.group(2).strip(), anti_patterns)
+            c_srcs = set()
+            for _, s in c_deps:
+                c_srcs |= s
+            cursor_sources[cname] = c_srcs
+            continue
+
+        # Unwrap EXECUTE IMMEDIATE '...'
+        m_dyn = re.match(r"(?is)^EXECUTE\s+IMMEDIATE\s+'((?:[^']|'')+)'", stmt)
+        if m_dyn:
+            dyn_sql = m_dyn.group(1).replace("''", "'")
+            parsed_items = _parse_single_oracle_stmt(dyn_sql, anti_patterns)
+        elif SQL_START_RE.match(stmt):
+            parsed_items = _parse_single_oracle_stmt(stmt, anti_patterns)
+        else:
+            # Skip PL/SQL variable declarations / assignments cleanly
+            continue
+
+        for tgt, srcs in parsed_items:
+            if tgt == "__standalone_select__":
+                standalone_reads |= srcs
+                continue
+            edges_set[tgt] |= srcs | inherited_sources
+
+    edges = {k: sorted(v) for k, v in sorted(edges_set.items())}
+    if not edges and standalone_reads:
+        edges["query_output"] = sorted(standalone_reads)
+
+    cycles = _find_all_cycles(edges)
+    unique_flags = list(dict.fromkeys(anti_patterns))
 
     return {
         "hasLoop": len(cycles) > 0,
-        "cycles": list(set(cycles)),
+        "cycles": cycles,
         "edges": edges,
-        "antiPatterns": anti_patterns,
+        "antiPatterns": unique_flags,
     }
 
 
@@ -478,7 +910,6 @@ def run_compiler_gate(target_platform: str, files: dict) -> dict:
             full_path.parent.mkdir(parents=True, exist_ok=True)
             full_path.write_text(out_content, encoding="utf-8")
 
-        # Auto-register any {{ source('schema', 'table') }} missing from YAML
         all_sql_sources = extract_sources_from_sql(
             [c for p, c in files.items() if p.endswith(".sql")]
         )
